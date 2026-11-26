@@ -1,4 +1,6 @@
 """World-model regression and imagined actor-critic updates."""
+import json
+
 import torch
 from torch import nn
 from booster_train.tasks.manager_based.supermimic_legacy.rewards import (
@@ -8,6 +10,7 @@ from .representation import (
     actor_observation, aux_state, full_state, goals_from_reference, integrate, loss_blocks,
     reference_bodies, represent, split_rep, termination_probability,
 )
+from .cap import improve_with_cap, rollout_grads as _rollout_grads
 
 
 def _adam(params, lr, beta2, device):
@@ -59,6 +62,13 @@ class Learner(nn.Module):
         self.critic_opt = _adam(critic.parameters(), cfg.learning_rate, 0.999, device)
         self.anchor = reference.root
         self.updates = 0
+        self.softcap = None
+        if cfg.softcap_json:
+            with open(cfg.softcap_json) as handle:
+                curve = json.load(handle)
+            self.softcap = {'x0': float(curve['x0']), 'alpha': float(curve['alpha'])}
+        if cfg.cap_mode == 'soft' and self.softcap is None:
+            raise ValueError('cap_mode=soft requires a readable softcap_json')
         self.model_step = self._model_step
         self.imagined_step = self._imagined_step
         if cfg.compile_mode and torch.device(device).type == 'cuda':
@@ -129,6 +139,14 @@ class Learner(nn.Module):
         return actor_observation(rep, previous, self.default_q, self.cfg.actor_obs)[:, None]
 
     def improve(self, state, context, phase, previous):
+        if self.cfg.cap_mode == 'off':
+            return self._improve_uncapped(state, context, phase, previous)
+        return improve_with_cap(self, state, context, phase, previous)
+
+    def rollout_grads(self, state, context, phase, previous, noise='none', sigma=0.0):
+        return _rollout_grads(self, state, context, phase, previous, noise=noise, sigma=sigma)
+
+    def _improve_uncapped(self, state, context, phase, previous):
         cfg = self.cfg
         self.actor.train()
         self.dynamics.train()

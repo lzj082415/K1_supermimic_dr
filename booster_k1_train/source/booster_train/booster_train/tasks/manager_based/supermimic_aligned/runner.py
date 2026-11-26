@@ -10,6 +10,7 @@ from torch.utils.tensorboard import SummaryWriter
 from .learner import Learner
 from .models import Actor, Critic, Dynamics
 from .replay import Replay
+from .cap import fit_softcap, grad_norm, save_softcap
 from .representation import (
     actor_obs_dim, actor_observation, aux_state, full_state, goals_from_reference,
     normalize_context, represent, termination_probability,
@@ -80,6 +81,8 @@ class AlignedRunner:
             represent(state), previous, self.default_q, self.cfg.actor_obs)[:, None]
 
     def _refresh_norms(self, state, action, actor_goal, previous):
+        if getattr(self, '_calibrating', False):
+            return
         modules = (self.dynamics, self.actor)
         for module in modules:
             module.train()
@@ -89,6 +92,39 @@ class AlignedRunner:
         self.actor.goal_norm.update(actor_goal)
         for module in modules:
             module.eval()
+
+    def calibrate_softcap(self, states=512, noise='obs', sigma=0.0, output=None):
+        """Offline L2-A calibration: two noisy rollouts per replay state.
+
+        The policy is held fixed.  The fitted curve is scale-free: it uses
+        ``G / median(G)``, so it follows the batch scale during training.
+        """
+        self._calibrating = True
+        try:
+            while self.replay.count < self.cfg.replay_steps:
+                self.collect()
+        finally:
+            self._calibrating = False
+        seeds = self.replay.sample_seeds(int(states), self.device)
+        state, context = seeds['state'], seeds['context']
+        phase, previous = seeds['phase'], seeds['prev_action']
+        self.actor.eval()
+        self.dynamics.eval()
+        g1 = self.learner.rollout_grads(state, context, phase, previous, noise=noise, sigma=sigma)
+        g2 = self.learner.rollout_grads(state, context, phase, previous, noise=noise, sigma=sigma)
+        self.actor.train()
+        self.dynamics.train()
+        norm1, norm2 = grad_norm(g1), grad_norm(g2)
+        dot = sum((a * b).sum(-1) for a, b in zip(g1, g2))
+        den = 0.5 * (norm1.square() + norm2.square())
+        norms = den.sqrt()
+        curve = fit_softcap(norms, dot, den)
+        path = Path(output) if output is not None else self.output / 'softcap.json'
+        save_softcap(path, curve, noise=noise, sigma=float(sigma), states=int(states))
+        print(f'[INFO] Softcap calibrated on {states} states -> {path}', flush=True)
+        print(f"[INFO] x0={curve['x0']:.4f} alpha={curve['alpha']:.4f} "
+              f"soft_mean_w={curve['soft_mean_w']:.4f} hard_mean_w={curve['hard_mean_w']:.4f}", flush=True)
+        return curve
 
     @torch.no_grad()
     def collect(self):

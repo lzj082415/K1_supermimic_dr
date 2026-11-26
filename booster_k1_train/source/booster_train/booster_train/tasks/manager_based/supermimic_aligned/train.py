@@ -34,8 +34,27 @@ def main():
                         help='Upper clamp for the actor log-std head.')
     parser.add_argument('--actuator_delay_steps', type=int, nargs=2, metavar=('LO', 'HI'),
                         help='Physics-step actuator delay range (5 ms each). Default from cfg.')
+    parser.add_argument('--actor_obs', choices=('proprio', 'rep_state'),
+                        help='Actor observation; rep_state reproduces the official 11-16 run.')
+    parser.add_argument('--checkpoint', type=Path, help='Load weights/optimizers/step from a .pt')
+    parser.add_argument('--cap_mode', choices=('off', 'hard', 'soft'),
+                        help='Per-rollout gradient weighting: off | hard cap | soft calibrated cap')
+    parser.add_argument('--cap_k', type=float, help='Hard-cap k (default 10)')
+    parser.add_argument('--softcap_json', type=Path, help='Calibration JSON produced by --calibrate')
+    parser.add_argument('--cap_target_mean', type=float,
+                        help='Rescale cap weights to this mean (optional fairness control)')
+    parser.add_argument('--calibrate', action='store_true',
+                        help='Run offline softcap calibration from --checkpoint and exit')
+    parser.add_argument('--calib_states', type=int, default=512)
+    parser.add_argument('--calib_noise', choices=('obs', 'act', 'none'), default='obs')
+    parser.add_argument('--calib_sigma', type=float, default=0.05)
+    parser.add_argument('--calib_output', type=Path)
+    parser.add_argument('--compile_mode', choices=('off', 'default', 'reduce-overhead'),
+                        help='Override cfg.compile_mode; use off to debug the second pass')
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
+    if args.calibrate and args.checkpoint is None:
+        parser.error('--calibrate requires --checkpoint')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     app = AppLauncher(args).app
@@ -67,6 +86,18 @@ def main():
             if getattr(args, key) is not None:
                 setattr(cfg, key, getattr(args, key))
         cfg.seed = args.seed
+        if args.actor_obs is not None:
+            cfg.actor_obs = args.actor_obs
+        if args.cap_mode is not None:
+            cfg.cap_mode = args.cap_mode
+        if args.cap_k is not None:
+            cfg.cap_k = args.cap_k
+        if args.softcap_json is not None:
+            cfg.softcap_json = str(args.softcap_json.resolve())
+        if args.cap_target_mean is not None:
+            cfg.cap_target_mean = args.cap_target_mean
+        if args.compile_mode is not None:
+            cfg.compile_mode = None if args.compile_mode == 'off' else args.compile_mode
         if args.log_std_max is not None:
             cfg.log_std_max = args.log_std_max
         if args.init_action_std is not None:
@@ -104,13 +135,27 @@ def main():
         dump_yaml(str(output / 'env.yaml'), env_cfg)
         (output / 'agent.json').write_text(json.dumps(asdict(cfg), indent=2))
         runner = AlignedRunner(env, cfg, output)
+        if args.checkpoint is not None:
+            runner.load(args.checkpoint.resolve())
+        if not args.calibrate and args.checkpoint is not None:
+            if args.iterations is None:
+                raise ValueError('training from --checkpoint requires --iterations > checkpoint step')
+            if cfg.iterations <= runner.steps:
+                raise ValueError(f'--iterations {cfg.iterations} must exceed checkpoint step {runner.steps}')
         write_status(state='running', num_envs=cfg.num_envs, iterations=cfg.iterations,
                      stochastic=cfg.stochastic_policy, updates_per_step=cfg.updates_per_vector_step,
                      compile_mode=cfg.compile_mode,
                      actuator_delay_steps=list(cfg.actuator_delay_steps),
-                     actor_obs=cfg.actor_obs)
-        runner.learn(lambda row: write_status(iteration=row['iteration'], updates=row['updates']))
-        write_status(state='complete')
+                     actor_obs=cfg.actor_obs, cap_mode=cfg.cap_mode,
+                     resume_from=str(args.checkpoint) if args.checkpoint is not None else None)
+        if args.calibrate:
+            curve = runner.calibrate_softcap(
+                states=args.calib_states, noise=args.calib_noise, sigma=args.calib_sigma,
+                output=args.calib_output.resolve() if args.calib_output is not None else None)
+            write_status(state='calibrated', softcap=curve)
+        else:
+            runner.learn(lambda row: write_status(iteration=row['iteration'], updates=row['updates']))
+            write_status(state='complete')
     except KeyboardInterrupt:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         if runner is not None:

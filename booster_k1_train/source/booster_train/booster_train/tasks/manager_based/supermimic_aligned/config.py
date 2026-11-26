@@ -61,6 +61,13 @@ class AlignedCfg:
     critic_epochs: int = 5
     critic_minibatches: int = 4
     compile_mode: str | None = 'reduce-overhead'
+    # Per-rollout gradient weighting.  'off' reproduces the original update.
+    # 'hard' is the paper's cap; 'soft' uses a calibrated reliability curve.
+    cap_mode: str = 'off'
+    cap_k: float = 10.0
+    softcap_json: str | None = None
+    # Optional scale so the weighted update has a prescribed mean weight.
+    cap_target_mean: float | None = None
 
     def validate(self):
         if self.history_length != 1:
@@ -84,6 +91,14 @@ class AlignedCfg:
         delay_lo, delay_hi = self.actuator_delay_steps
         if not 0 <= delay_lo <= delay_hi:
             raise ValueError('Invalid actuator delay')
+        if self.cap_mode not in ('off', 'hard', 'soft'):
+            raise ValueError("cap_mode must be 'off', 'hard' or 'soft'")
+        if self.cap_k <= 0:
+            raise ValueError('cap_k must be positive')
+        if self.cap_target_mean is not None and self.cap_target_mean <= 0:
+            raise ValueError('cap_target_mean must be positive')
+        if self.cap_mode != 'off' and self.entropy_alpha > 0:
+            raise ValueError('cap/softcap currently requires entropy_alpha == 0')
 
     def smoke(self):
         self.num_envs = 4
