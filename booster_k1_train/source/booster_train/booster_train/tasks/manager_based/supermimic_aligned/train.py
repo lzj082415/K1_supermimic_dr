@@ -51,10 +51,20 @@ def main():
     parser.add_argument('--calib_output', type=Path)
     parser.add_argument('--compile_mode', choices=('off', 'default', 'reduce-overhead'),
                         help='Override cfg.compile_mode; use off to debug the second pass')
+    parser.add_argument('--eval', action='store_true',
+                        help='Deterministic full-clip evaluation from --checkpoint; no training')
+    parser.add_argument('--eval_output', type=Path)
+    parser.add_argument('--eval_max_steps', type=int, default=20000)
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
     if args.calibrate and args.checkpoint is None:
         parser.error('--calibrate requires --checkpoint')
+    if args.eval and args.calibrate:
+        parser.error('--eval and --calibrate are mutually exclusive')
+    if args.eval and args.checkpoint is None:
+        parser.error('--eval requires --checkpoint')
+    if args.eval and not (args.motion_files or args.motion_dir):
+        parser.error('--eval requires --motion_files or --motion_dir')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     app = AppLauncher(args).app
@@ -122,6 +132,19 @@ def main():
             env_cfg.commands.motion.motion_files = None
             env_cfg.commands.motion.motion_dir = str(args.motion_dir.resolve())
             env_cfg.commands.motion.motion_file = env_cfg.commands.motion.motion_dir
+        if args.eval:
+            if args.motion_files:
+                eval_clips = len(args.motion_files)
+            else:
+                eval_clips = len(sorted(Path(args.motion_dir).rglob('*.npz')))
+            if eval_clips < 1:
+                raise ValueError('no evaluation clips found')
+            env_cfg.evaluation = True
+            env_cfg.commands.motion.play = True
+            env_cfg.episode_length_s = 1e5
+            env_cfg.actions.joint_pos.noise_std = 0.
+            env_cfg.scene.num_envs = eval_clips
+            cfg.num_envs = eval_clips
         if args.device:
             env_cfg.sim.device = args.device
         env_cfg.sim.log_dir = str(output / 'sim')
@@ -137,7 +160,7 @@ def main():
         runner = AlignedRunner(env, cfg, output)
         if args.checkpoint is not None:
             runner.load(args.checkpoint.resolve())
-        if not args.calibrate and args.checkpoint is not None:
+        if not args.calibrate and not args.eval and args.checkpoint is not None:
             if args.iterations is None:
                 raise ValueError('training from --checkpoint requires --iterations > checkpoint step')
             if cfg.iterations <= runner.steps:
@@ -148,7 +171,12 @@ def main():
                      actuator_delay_steps=list(cfg.actuator_delay_steps),
                      actor_obs=cfg.actor_obs, cap_mode=cfg.cap_mode,
                      resume_from=str(args.checkpoint) if args.checkpoint is not None else None)
-        if args.calibrate:
+        if args.eval:
+            report = runner.evaluate(args.eval_max_steps)
+            path = args.eval_output.resolve() if args.eval_output is not None else output / 'evaluation.json'
+            path.write_text(json.dumps(report, indent=2))
+            write_status(state='evaluated', evaluation=report)
+        elif args.calibrate:
             curve = runner.calibrate_softcap(
                 states=args.calib_states, noise=args.calib_noise, sigma=args.calib_sigma,
                 output=args.calib_output.resolve() if args.calib_output is not None else None)

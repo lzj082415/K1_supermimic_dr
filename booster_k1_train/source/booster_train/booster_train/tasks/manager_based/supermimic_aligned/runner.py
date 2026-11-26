@@ -127,6 +127,69 @@ class AlignedRunner:
         return curve
 
     @torch.no_grad()
+    def evaluate(self, max_steps=20000):
+        """Deterministic full-clip evaluation, one clip per environment.
+
+        The environment must be built with ``evaluation=True``,
+        ``motion.play=True`` and no truncation.  Each env starts at the first
+        frame of its clip; the loop stops at the last frame or a fall.
+        """
+        self.actor.eval()
+        self.dynamics.eval()
+        env = self.env
+        command = env.command_manager.get_term('motion')
+        motion = command.motion
+        n = env.num_envs
+        returns = torch.zeros(n, device=self.device)
+        steps = torch.zeros(n, device=self.device)
+        falls = torch.zeros(n, dtype=torch.bool, device=self.device)
+        finished = torch.zeros(n, dtype=torch.bool, device=self.device)
+        zeros = torch.zeros_like(self.previous_action)
+        for _ in range(int(max_steps)):
+            state = sim_mdp.full_state(env)
+            phase = command.time_steps.clone()
+            last = motion.clip_last[motion.frame_clip[phase.clamp(0, motion.length - 1)]]
+            clip_end = phase >= last
+            history = self._actor_history(state, self.previous_action)
+            _, goal = self._goals(state, phase)
+            action = self.actor(history, goal)
+            _, reward, done, timeout, extras = env.step(action)
+            executed = extras['supermimic']['action']
+            active = ~finished
+            returns += reward * active
+            steps += active.float()
+            falls |= done & ~timeout & active
+            boundary = done | timeout | clip_end
+            self.previous_action = torch.where(boundary[:, None], zeros, executed)
+            finished |= boundary
+            if bool(finished.all()):
+                break
+        self.actor.train()
+        self.dynamics.train()
+        normalized = returns / (self.learner.max_step_reward * steps.clamp_min(1))
+        values = normalized[finished]
+        clips = []
+        for index in range(n):
+            clips.append({
+                'clip': motion.clip_names[index] if index < len(motion.clip_names) else str(index),
+                'normalized_return': float(normalized[index]),
+                'steps': int(steps[index]),
+                'fell': bool(falls[index]),
+                'finished': bool(finished[index]),
+            })
+        return {
+            'clips': int(n),
+            'finished': int(finished.sum()),
+            'censored': int((~finished).sum()),
+            'falls': int(falls.sum()),
+            'fall_rate': float(falls.float().mean()),
+            'normalized_return': float(values.mean()) if len(values) else None,
+            'worst10': float(values.quantile(0.1)) if len(values) else None,
+            'worst1': float(values.quantile(0.01)) if len(values) else None,
+            'per_clip': clips,
+        }
+
+    @torch.no_grad()
     def collect(self):
         env, cfg = self.env, self.cfg
         command = env.command_manager.get_term('motion')
