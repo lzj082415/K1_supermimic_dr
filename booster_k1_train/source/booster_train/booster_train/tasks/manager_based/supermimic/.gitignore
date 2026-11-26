@@ -1,0 +1,3 @@
+# The repository ignores every tests/ directory; keep this algorithm's tests.
+!tests/
+!tests/*.py

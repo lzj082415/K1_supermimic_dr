@@ -1,0 +1,120 @@
+"""Hyperparameters taken from /root/supermimic's runner and learner configs.
+
+Iterations are vector simulator steps. With 4096 envs the official replay
+ratio of 16 produces 0.4 optimizer updates per step. The Gaussian variant
+samples a diagonal Gaussian in raw action coordinates and does not add a
+second execution-noise term.
+"""
+from dataclasses import dataclass
+
+
+@dataclass
+class AlignedCfg:
+    seed: int = 42
+    num_envs: int = 4096
+    iterations: int = 1_000_000
+    save_interval: int = 1000
+    log_interval: int = 10
+    history_length: int = 1
+    # Deployable policy obs: proprio drops privileged root height z and body lin vel v_b.
+    # Critic / world model still see full gencoord + sim context.
+    actor_obs: str = 'proprio'
+    goal_frames: int = 10
+    goal_stride: int = 5
+    latent_dim: int = 32
+    dynamics_hidden: tuple = (2048, 2048, 2048)
+    actor_hidden: tuple = (2048, 1024, 512, 256)
+    critic_hidden: tuple = (256, 128)
+    model_window: int = 8
+    model_batches: int = 10
+    model_batch_size: int = 2048
+    policy_batches: int = 1
+    policy_batch_size: int = 4096
+    horizon: int = 32
+    replay_steps: int = 1000
+    replay_ratio: int = 16
+    learning_rate: float = 2e-4
+    actor_beta2: float = 0.95
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    grad_norm: float = 1.0
+    actor_grad_value: float = 0.1
+    action_noise_std: float = 0.1
+    stochastic_policy: bool = False
+    entropy_alpha: float = 0.0
+    log_std_min: float = -5.0
+    log_std_max: float = -1.0
+    log_std_init: float = -2.302585092994046
+    termination_softness: float = 0.05
+    anchor_pos_threshold: float = 0.25
+    anchor_ori_threshold: float = 0.8
+    decimation: int = 4
+    dt: float = 0.02
+    # Physics-step actuator delay (sim dt = 5 ms). (4, 8) ≈ 20–40 ms on reset.
+    # Overrides the env default of zero delay used for paper-matched sims.
+    actuator_delay_steps: tuple = (4, 8)
+    replay_device: str = 'cpu'
+    nominal_root_pos: float = 0.01
+    nominal_root_ori: float = 0.02
+    nominal_joint_pos: float = 0.1
+    nominal_joint_vel: float = 3.14
+    critic_epochs: int = 5
+    critic_minibatches: int = 4
+    compile_mode: str | None = 'reduce-overhead'
+
+    def validate(self):
+        if self.history_length != 1:
+            raise ValueError('The aligned actor reads one observation frame')
+        if self.actor_obs not in ('proprio', 'rep_state'):
+            raise ValueError("actor_obs must be 'proprio' or 'rep_state'")
+        if self.goal_frames < 1 or self.goal_stride < 1:
+            raise ValueError('Invalid goal window')
+        if self.stochastic_policy and self.action_noise_std != 0:
+            raise ValueError('A Gaussian policy must not add a second execution noise')
+        if self.entropy_alpha < 0:
+            raise ValueError('entropy_alpha must be nonnegative')
+        if not self.log_std_min < self.log_std_init < self.log_std_max:
+            raise ValueError('log_std_init must lie inside its bounds')
+        if not 0 < self.gamma < 1 or not 0 <= self.gae_lambda <= 1:
+            raise ValueError('Invalid discount')
+        if self.replay_steps <= self.model_window:
+            raise ValueError('Replay is shorter than a world-model window')
+        if self.termination_softness <= 0:
+            raise ValueError('termination_softness must be positive')
+        delay_lo, delay_hi = self.actuator_delay_steps
+        if not 0 <= delay_lo <= delay_hi:
+            raise ValueError('Invalid actuator delay')
+
+    def smoke(self):
+        self.num_envs = 4
+        self.iterations = 12
+        self.save_interval = 12
+        self.log_interval = 1
+        self.replay_steps = 32
+        self.model_batches = 1
+        self.model_batch_size = 4
+        self.policy_batches = 1
+        self.policy_batch_size = 4
+        self.horizon = 4
+        self.model_window = 4
+        self.dynamics_hidden = (32, 32)
+        self.actor_hidden = (32, 32)
+        self.critic_hidden = (32, 32)
+        self.critic_epochs = 1
+        self.critic_minibatches = 2
+        self.compile_mode = None
+        return self
+
+    @property
+    def updates_per_vector_step(self):
+        denom = self.model_batches * self.model_batch_size * self.model_window
+        return self.num_envs / denom * self.replay_ratio
+
+
+@dataclass
+class AlignedGaussCfg(AlignedCfg):
+    stochastic_policy: bool = True
+    action_noise_std: float = 0.0
+    entropy_alpha: float = 0.0
+    # Initial diagonal Gaussian std = 0.2 (was 0.1 / ln(0.1)).
+    log_std_init: float = -1.6094379124341003

@@ -1,0 +1,69 @@
+# DiT Diffusion — K1 Long Jump Score-Matching Prior
+#
+# Trains on a single GMR-retargeted long-jump clip:
+#   booster_gmr/outputs/K1_long_jump.pkl
+#
+# Layout per frame (29 dims):
+#   root_pos(3) + root_quat_xyzw(4) + dof_pos(22)
+#
+# Usage (from booster_train/):
+#   python scripts/rsl_rl/train_diffusion.py \
+#       --config source/booster_train/config/diffusion_k1_long_jump.yaml
+#
+# Relative data_files paths resolve against the workspace root (lzj_projects/).
+
+# ---------------------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------------------
+data_files:
+  - "booster_gmr/outputs/K1_long_jump.pkl"
+
+data_key: "joint_pos"   # only used for .npz; ignored for .csv / .pkl
+
+# Sequence length at target_fps. 32 @ 50Hz ≈ 0.64s motion snippet.
+num_frames: 32
+stride: 1
+std_clip: 0.2
+
+# GMR pkl root_rot is xyzw.
+# RL reward converts Isaac wxyz → xyzw to match this.
+quat_order: "xyzw"
+
+# Retargeted clip is ~30 Hz; resample to Isaac control rate (dt=0.02 → 50 Hz)
+# so the score prior matches diffusion_motion_prior_reward frame spacing.
+source_fps: 30.0
+target_fps: 50.0
+
+# ---------------------------------------------------------------------------
+# Model
+# ---------------------------------------------------------------------------
+hidden_dim: 256
+num_heads: 4
+num_layers: 2
+dropout: 0.0
+
+# ---------------------------------------------------------------------------
+# Diffusion
+# ---------------------------------------------------------------------------
+num_timesteps: 50
+
+# ---------------------------------------------------------------------------
+# Training
+# ---------------------------------------------------------------------------
+batch_size: 256
+lr: 0.0001
+weight_decay: 0.0
+num_iterations: 50000
+grad_clip_norm: 1.0
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+log_dir: "logs/diffusion_long_jump"
+log_interval: 200
+save_interval: 2000
+
+# ---------------------------------------------------------------------------
+# Device
+# ---------------------------------------------------------------------------
+device: "cuda"

@@ -1,0 +1,62 @@
+# DiT Diffusion Model Training Configuration (legacy / single-file)
+#
+# For K1 long-jump retargeted CSVs + 30→50 Hz resampling, prefer:
+#   source/booster_train/config/diffusion_k1_long_jump.yaml
+#
+# Usage:
+#   python scripts/rsl_rl/train_diffusion.py --config source/booster_train/config/diffusion_k1.yaml
+#   python scripts/rsl_rl/train_diffusion.py --device cpu
+#
+# Note: multi-file lists use **per-clip** sliding windows (no cross-file concat).
+# Directories and globs are also supported in data_files.
+
+# ---------------------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------------------
+# .npz: uses ``data_key`` (e.g. joint_pos — 22-D joints only in k1_long_jump.npz)
+# .csv: full rows; GMR layout is root_pos(3)+root_quat_xyzw(4)+dof(22)
+data_files:
+  - "booster_assets/motions/K1/k1_long_jump.npz"
+  # - "booster_assets/motions/K1/k1_mj2_seg1_50fps.csv"
+  # - "booster_assets/motions/K1/k1_fight_001_30fps.csv"
+data_key: "joint_pos"        # Key for .npz files; ignored for .csv
+num_frames: 16               # Sequence length (frames per training sample)
+stride: 1                    # Sliding window stride (1 = all possible windows)
+std_clip: 0.2                # Minimum std for Z-score normalization
+quat_order: "xyzw"           # unused for joint-only npz; kept for checkpoint meta
+source_fps: 0.0              # 0 = disable resampling
+target_fps: 0.0
+
+# ---------------------------------------------------------------------------
+# Model
+# ---------------------------------------------------------------------------
+hidden_dim: 256      # Transformer hidden dimension
+num_heads: 4         # Attention heads per block
+num_layers: 2        # Number of DiT transformer blocks
+dropout: 0.0         # Dropout rate
+
+# ---------------------------------------------------------------------------
+# Diffusion
+# ---------------------------------------------------------------------------
+num_timesteps: 50    # Total diffusion timesteps T
+
+# ---------------------------------------------------------------------------
+# Training
+# ---------------------------------------------------------------------------
+batch_size: 256      # Training batch size
+lr: 0.0001           # AdamW learning rate
+weight_decay: 0.0    # AdamW weight decay
+num_iterations: 50000  # Total training iterations
+grad_clip_norm: 1.0  # Gradient clipping norm
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+log_dir: "logs/diffusion"    # Root log directory
+log_interval: 200            # Log loss every N iterations
+save_interval: 2000           # Save checkpoint every N iterations
+
+# ---------------------------------------------------------------------------
+# Device
+# ---------------------------------------------------------------------------
+device: "cuda"       # Training device (cuda or cpu)

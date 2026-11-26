@@ -1,0 +1,143 @@
+"""Standalone entry. AppLauncher must run before the task imports."""
+import argparse
+from dataclasses import asdict
+from datetime import datetime
+import json
+from pathlib import Path
+import signal
+
+
+def main():
+    from isaaclab.app import AppLauncher
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--num_envs', type=int)
+    parser.add_argument('--iterations', type=int)
+    parser.add_argument('--save_interval', type=int)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--smoke', action='store_true')
+    parser.add_argument('--task', default='Booster-K1-MultiMotion-SuperMimicPast-v0')
+    parser.add_argument('--motion_dir', type=Path)
+    parser.add_argument('--motion_files', nargs='+')
+    AppLauncher.add_app_launcher_args(parser)
+    args = parser.parse_args()
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    app = AppLauncher(args).app
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    env = runner = None
+    exit_code = 0
+    status = dict(state='initializing', started=datetime.now().isoformat())
+
+    def write_status(**items):
+        status.update(items)
+        temp = output / 'status.tmp'
+        temp.write_text(json.dumps(status, indent=2, ensure_ascii=False))
+        temp.replace(output / 'status.json')
+
+    write_status()
+    try:
+        import torch
+        import gymnasium as gym
+        import booster_train.tasks
+        from isaaclab_tasks.utils import load_cfg_from_registry
+        from isaaclab.utils.io import dump_yaml
+        from booster_train.tasks.manager_based.supermimic_past.runner import PastRunner
+        cfg = load_cfg_from_registry(args.task, 'supermimic_cfg_entry_point')
+        env_cfg = load_cfg_from_registry(args.task, 'env_cfg_entry_point')
+        if args.smoke:
+            cfg.smoke()
+        for key in ('num_envs', 'iterations', 'save_interval'):
+            if getattr(args, key) is not None:
+                setattr(cfg, key, getattr(args, key))
+        cfg.seed = args.seed
+        cfg.validate()
+        torch.manual_seed(cfg.seed)
+        torch.set_num_threads(2)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        env_cfg.scene.num_envs = cfg.num_envs
+        env_cfg.seed = cfg.seed
+        env_cfg.actions.joint_pos.noise_std = 0.
+        if args.motion_files:
+            env_cfg.commands.motion.motion_files = [str(Path(p).resolve()) for p in args.motion_files]
+            env_cfg.commands.motion.motion_file = env_cfg.commands.motion.motion_files[0]
+        elif args.motion_dir is not None:
+            env_cfg.commands.motion.motion_files = None
+            env_cfg.commands.motion.motion_dir = str(args.motion_dir.resolve())
+            env_cfg.commands.motion.motion_file = env_cfg.commands.motion.motion_dir
+        if args.device:
+            env_cfg.sim.device = args.device
+        env_cfg.sim.log_dir = str(output / 'sim')
+        env = gym.make(args.task, cfg=env_cfg).unwrapped
+        if abs(env.step_dt - cfg.dt) > 1e-9:
+            raise ValueError('Control step must stay at 50 Hz')
+        env.reset(seed=cfg.seed)
+        env.scene.write_data_to_sim()
+        env.sim.forward()
+        env.scene.update(env.step_dt)
+        dump_yaml(str(output / 'env.yaml'), env_cfg)
+        (output / 'agent.json').write_text(json.dumps(asdict(cfg), indent=2))
+        runner = PastRunner(env, cfg, output)
+        write_status(state='running', num_envs=cfg.num_envs, iterations=cfg.iterations,
+                     stochastic=cfg.stochastic_policy, updates_per_step=cfg.updates_per_vector_step,
+                     compile_mode=cfg.compile_mode)
+        runner.learn(lambda row: write_status(iteration=row['iteration'], updates=row['updates']))
+        write_status(state='complete')
+    except KeyboardInterrupt:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if runner is not None:
+            runner.save('model_interrupt.pt')
+        write_status(state='stopped_by_user')
+        exit_code = 130
+    except BaseException as exc:
+        import traceback
+        traceback.print_exc()
+        write_status(state='failed', error=repr(exc))
+        exit_code = 1
+    finally:
+        if runner is not None:
+            runner.close()
+        if env is not None:
+            env.close()
+        app.close()
+    if exit_code:
+        raise SystemExit(exit_code)
+
+
+def supervise():
+    import os
+    import subprocess
+    import sys
+    if '--help' in sys.argv or '-h' in sys.argv:
+        return subprocess.call([sys.executable, __file__, '--_worker', *sys.argv[1:]])
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--output', type=Path, required=True)
+    args, _ = parser.parse_known_args()
+    worker = subprocess.Popen([sys.executable, __file__, '--_worker', *sys.argv[1:]], start_new_session=True)
+    try:
+        try:
+            code = worker.wait()
+        except KeyboardInterrupt:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            if worker.poll() is None:
+                os.killpg(worker.pid, signal.SIGINT)
+            code = worker.wait()
+    finally:
+        if worker.poll() is None:
+            os.killpg(worker.pid, signal.SIGTERM)
+            worker.wait()
+    if code != 0:
+        return code if code > 0 else 128 - code
+    status_file = args.output.resolve() / 'status.json'
+    status = json.loads(status_file.read_text()) if status_file.exists() else {}
+    return {'complete': 0, 'stopped_by_user': 130, 'failed': 1}.get(status.get('state'), 1)
+
+
+if __name__ == '__main__':
+    import sys
+    if '--_worker' in sys.argv:
+        sys.argv.remove('--_worker')
+        main()
+    else:
+        raise SystemExit(supervise())

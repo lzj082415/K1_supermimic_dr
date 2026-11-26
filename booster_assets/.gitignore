@@ -1,0 +1,60 @@
+# Operating System Files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# IDE and Editor Files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Backup Files
+*.bak
+*.backup
+*.tmp
+
+# Build and Generated Files
+build/
+dist/
+*.pyc
+__pycache__/
+
+# Python packaging / install artifacts
+*.egg-info/
+*.egg
+.eggs/
+pip-wheel-metadata/
+*.whl
+.installed.cfg
+*.manifest
+*.spec
+
+# Simulation and Visualization Generated Files
+*.gz
+*.log
+*.dat
+# *.npz  # allow built-in motions; datasets stay outside repo
+*.pt
+
+# CAD and Mesh Backup Files
+*.stl.bak
+*.obj.bak
+*.dae.bak
+*.blend1
+*.blend2
+
+# Environment and Dependencies
+venv/
+env/
+.env
+node_modules/
+
+# Debug Files
+debug/
+*.debug

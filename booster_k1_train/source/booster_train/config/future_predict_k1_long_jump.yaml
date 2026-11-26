@@ -1,0 +1,83 @@
+# K1 LongJump FuturePredict — roll / outcome-head hyperparameters
+#
+# 主奖励：可学习结果头 JumpOutcomeHead（MLP）
+#   r_pred = α·p_air + β·p_land_ok − γ·p_fall
+# 延迟监督：真实未来 H 步的 contact flags（outcome_flags 观测组）
+#
+# 环境课程（见 future_predict_env_cfg）：
+#   ~0–600 iter  先学起跳/腾空（距离奖励弱）
+#   ~600–2500    线性加大 long_jump_distance 权重与 max_speed
+#
+# reward_mode:
+#   outcome — 结果头（默认，论文主方法）
+#   dit     — 旧冻结 DiT SMP（消融）
+#   off     — 不加预测奖励
+
+# ---------------------------------------------------------------------------
+# Predictor / roll
+# ---------------------------------------------------------------------------
+seq_len: 16
+roll_steps: 50
+imag_roll_steps: 3
+imag_every_n_steps: 4
+
+# ---------------------------------------------------------------------------
+# Reward mode
+# ---------------------------------------------------------------------------
+reward_mode: "outcome"
+imag_reward_coef: 0.5
+score_warmup_iters: 200
+score_ramp_iters: 500
+
+# Outcome MLP head
+outcome_horizon: 40          # 未来 H 步标签窗口（0.8s @ dt=0.02）
+outcome_alpha: 0.8           # p_air（略降，少刷原地腾空）
+outcome_beta: 0.8            # p_land_ok（原 1.5 过强，易变 hop-land）
+outcome_gamma: 1.2           # p_fall
+outcome_learning_rate: 0.0003
+outcome_loss_coef: 1.0
+outcome_num_epochs: 1
+outcome_num_mini_batches: 4
+outcome_max_samples: 32768
+outcome_max_mini_batch_size: 1024
+outcome_max_grad_norm: 1.0
+outcome_hidden_dims: [256, 128]
+
+# 相位门控：前移覆盖下蹲→起跳，收掉过晚的纯落地段
+score_phase_gate: true
+score_phase_index: 44
+score_phase_min: 0.05
+score_phase_max: 0.70
+
+# ---------------------------------------------------------------------------
+# Legacy DiT (only if reward_mode=dit)
+# ---------------------------------------------------------------------------
+score_checkpoint_path: "/home/zxq/lzj_projects/logs/diffusion_long_jump/diffusion_20260807_155159/checkpoints/model_iter012000.pt"
+score_target: "real_short"
+score_stride: 1
+score_window_discount: 0.99
+score_reward_std: 0.5
+score_max_batch_size: 2048
+score_max_windows: 0
+score_t_mode: "fixed"
+score_t_fixed: 10
+score_t_mean_samples: 4
+
+# ---------------------------------------------------------------------------
+# Predictor training (aux state MSE)
+# ---------------------------------------------------------------------------
+# Outcome mode does not use FutureStateEncoder for imag reward; keep off.
+aux_loss_coef: 0.0
+predictor_learning_rate: 0.0003
+predictor_num_epochs: 1
+predictor_num_mini_batches: 4
+predictor_max_mini_batch_size: 1024
+predictor_max_samples: 32768
+predictor_rollout_steps: 3
+predictor_rollout_discount: 0.5
+predictor_max_grad_norm: 1.0
+pred_root_pos_coef: 1.0
+pred_quat_coef: 2.0
+pred_joint_pos_coef: 1.0
+pred_joint_vel_coef: 0.25
+pred_frame_discount: 0.98

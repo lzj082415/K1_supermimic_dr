@@ -1,0 +1,126 @@
+{
+  "version": "supermimic_k1_reproduced_v2",
+  "reference_commit": "ba6105349069bf040f1fdad60873d13138d505a2",
+  "python": "/data/lzj_booster_train/bin/python",
+  "local_implementation": {
+    "external_algorithm_imports": [],
+    "repository_symlinks": [],
+    "external_repository_needed_at_runtime": false,
+    "external_repository_needed_by_tests": false
+  },
+  "source_backup": "/home/lzj/lzj_projects/booster_train/outputs/supermimic_reproduced_migration/20261102_222858/previous_v1",
+  "tests": {
+    "passed": 28,
+    "last_run_seconds": 6.55,
+    "command": "python source/booster_train/booster_train/tasks/manager_based/supermimic/tests/run_tests.py"
+  },
+  "frozen_reference_reward_parity": {
+    "per_term_max_abs": {
+      "motion_global_root_pos": 0.0,
+      "motion_global_root_ori": 0.0,
+      "motion_body_pos": 0.0,
+      "motion_body_ori": 3.3881317890172014e-20,
+      "motion_body_lin_vel": 0.0,
+      "motion_body_ang_vel": 0.0,
+      "action_rate_l2": 0.0,
+      "joint_limit": 0.0,
+      "total": 0.0
+    },
+    "maximum": 3.3881317890172014e-20,
+    "caveat": "Frozen vectors from original reference kernel; quaternion primitives shimmed with local pure Torch during offline export. Separate rotation/FK/physics checks cover those primitives."
+  },
+  "integration": {
+    "path": "/home/lzj/lzj_projects/booster_train/outputs/supermimic_reproduced_v2_local_smoke",
+    "state": "complete",
+    "vector_steps": 12,
+    "updates": 2,
+    "num_envs": 4,
+    "model_window": 8,
+    "imagination_horizon": 32,
+    "network_widths": "full configured widths; reduced logical batches for smoke only",
+    "last_online_reward_parity_max": 2.7939677238464355e-09
+  },
+  "physical_context_and_terminal_rewards": {
+    "context": {
+      "friction": 0.0,
+      "calibration": 0.0,
+      "torso_com": 3.725290298461914e-09
+    },
+    "terminal_transition": {
+      "checks": {
+        "motion_end_is_timeout": true,
+        "height_deviation_is_fall": true,
+        "terminal_target_is_pre_reset": true,
+        "reset_is_not_target": true,
+        "logged_old_context": true,
+        "reset_context_changed": true,
+        "logged_old_reference": true,
+        "clean_actions_preserved": true,
+        "execution_noise_separate": true,
+        "torso_com_constant_across_resets": true,
+        "reward_parity": true
+      },
+      "maximum_reward_difference": 7.450580596923828e-09,
+      "per_term_difference": {
+        "motion_global_root_pos": 0.0,
+        "motion_global_root_ori": 9.313225746154785e-10,
+        "motion_body_pos": 0.0,
+        "motion_body_ori": 5.587935447692871e-09,
+        "motion_body_lin_vel": 3.725290298461914e-09,
+        "motion_body_ang_vel": 2.7939677238464355e-09,
+        "action_rate_l2": 0.0,
+        "joint_limit": 0.0,
+        "total": 7.450580596923828e-09
+      }
+    }
+  },
+  "kinematics": {
+    "position": 5.031211003370117e-07,
+    "orientation": 1.356652433059935e-06,
+    "linear_velocity": 1.2200766832393128e-06,
+    "angular_velocity": 1.3461679372994695e-05
+  },
+  "native_cuda_compilation": {
+    "imagination_compile_and_first_backward_seconds": 76.60442822286859,
+    "imagination_forward_max_abs": 1.1920928955078125e-07,
+    "imagination_gradient_max_abs": 7.275957614183426e-12,
+    "model_compile_and_first_backward_seconds": 7.048862040042877,
+    "model_forward_max_abs": 5.029141902923584e-07,
+    "model_gradient_max_abs": 1.30385160446167e-07,
+    "passed": true,
+    "scope": "Small MLPs, real K1 FK/reward/state semantics; not a formal throughput benchmark."
+  },
+  "ctrl_c": {
+    "sigint_sent": true,
+    "process_return_code": 130,
+    "state": "stopped_by_user",
+    "checkpoint_exists": true
+  },
+  "resume": {
+    "state": "complete",
+    "from_vector_step": 10,
+    "from_updates": 1,
+    "to_vector_step": 22,
+    "to_updates": 3,
+    "replay_rewarmed": true,
+    "exit_code": 0
+  },
+  "play_loading": {
+    "state": "complete",
+    "physical_steps": 25,
+    "censored_trial": true,
+    "note": "Loading and stepping only; not an effectiveness result."
+  },
+  "long_training_started": false,
+  "old_checkpoint_compatible": false,
+  "old_checkpoint_preserved": true,
+  "known_adaptations": [
+    "K1 22 DOF and Trunk root/anchor instead of G1 29 DOF with pelvis/torso.",
+    "Isaac Lab/PhysX instead of mjlab/MuJoCo Warp.",
+    "256 reusable friction material buckets for PhysX material capacity.",
+    "CPU FIFO and imagined microbatch gradient accumulation for local memory.",
+    "Explicit pre-reset successor storage, no shifted terminal-row labels.",
+    "Single fight_001 reference interface, single GPU; no multi-skill benchmark/DDP/hardware validation."
+  ],
+  "conclusion": "Implementation, reward, gradients and bounded simulator path verified. No convergence, full-scale speed, or control superiority claim."
+}

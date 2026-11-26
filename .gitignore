@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.env
+.env.*
+
+# Weights / logs / data (keep out of git)
+*.pt
+*.pth
+*.tar.gz
+*.log
+outputs/
+runs/
+gpufree-data/
+datasets/
+
+# Isaac / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Do not ignore small built-in asset motions under booster_assets/
+!booster_assets/motions/**/*.npz

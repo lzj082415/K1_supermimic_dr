@@ -1,0 +1,12 @@
+"""Register K1 multi-clip SuperMimic without replacing fight_001."""
+import gymnasium as gym
+
+gym.register(
+    id='Booster-K1-MultiMotion-SuperMimic-v0',
+    entry_point='booster_train.tasks.manager_based.supermimic.env:SuperMimicEnv',
+    disable_env_checker=True,
+    kwargs={
+        'env_cfg_entry_point': f'{__name__}.env_cfg:SuperMimicMultiMotionEnvCfg',
+        'supermimic_cfg_entry_point': f'{__name__}.agent_cfg:SuperMimicMultiMotionCfg',
+    },
+)
