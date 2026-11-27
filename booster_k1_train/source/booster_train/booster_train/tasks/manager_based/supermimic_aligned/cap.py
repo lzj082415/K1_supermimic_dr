@@ -160,7 +160,7 @@ def grad_norm(grads):
 
 
 # --------------------------------------------------------------------------- capped update
-def improve_with_cap(learner, state, context, phase, previous):
+def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
     cfg = learner.cfg
     learner.actor.train()
     learner.dynamics.train()
@@ -174,6 +174,10 @@ def improve_with_cap(learner, state, context, phase, previous):
     term_total = state.new_zeros(len(REWARD_NAMES))
     rollout = []
     actions, histories, goals, noises = [], [], [], []
+    if is_weight is None:
+        is_weight = ret.new_ones(ret.shape)
+    else:
+        is_weight = is_weight.detach().reshape(-1).to(dtype=ret.dtype)
 
     for t in range(cfg.horizon):
         world_goal, actor_goal = goals_from_reference(
@@ -214,13 +218,16 @@ def improve_with_cap(learner, state, context, phase, previous):
     objective = ret + cfg.entropy_alpha * entropy_return
 
     grads = torch.autograd.grad(objective.sum(), actions)
-    norms = grad_norm(grads)
-    weights, median = cap_weights(norms, cfg, getattr(learner, 'softcap', None))
+    raw_norms = grad_norm(grads)
+    # Paper: weight by 1/q before applying the cap to the weighted norms.
+    weighted_norms = raw_norms * is_weight
+    weights, median = cap_weights(weighted_norms, cfg, getattr(learner, 'softcap', None))
+    scale = weights * is_weight
 
     learner.actor_opt.zero_grad(set_to_none=True)
     for t in range(cfg.horizon):
         action = _action(learner.actor, histories[t], goals[t], noises[t])
-        loss = -(weights[:, None] * grads[t].detach() * action).sum(-1).mean()
+        loss = -(scale[:, None] * grads[t].detach() * action).sum(-1).mean()
         loss.backward()
     params = [p for p in learner.actor.parameters() if p.requires_grad]
     actor_grad = nn.utils.clip_grad_norm_(params, cfg.grad_norm)
@@ -241,6 +248,8 @@ def improve_with_cap(learner, state, context, phase, previous):
             returns[t] = (advantage + values[t]).clamp(max=learner.value_max)
             nxt = values[t]
     flat_features, flat_returns = features.flatten(0, 1).detach(), returns.flatten()
+    # Tile IS weights across the horizon so critic rows match flattened features.
+    flat_is = is_weight.repeat(cfg.horizon)
     usable = (flat_returns.shape[0] // cfg.critic_minibatches) * cfg.critic_minibatches
     order = torch.randperm(usable, device=flat_returns.device)
     learner.critic.requires_grad_(True)
@@ -248,7 +257,8 @@ def improve_with_cap(learner, state, context, phase, previous):
     splits = order.view(cfg.critic_minibatches, -1)
     for _ in range(cfg.critic_epochs):
         for index in splits:
-            loss = (learner.critic(flat_features[index]) - flat_returns[index]).square().mean()
+            err = (learner.critic(flat_features[index]) - flat_returns[index]).square()
+            loss = (err * flat_is[index]).mean()
             _clip_critic(learner, loss)
             value_loss = value_loss + loss.detach()
     value_loss = value_loss / (cfg.critic_epochs * cfg.critic_minibatches)
@@ -264,15 +274,18 @@ def improve_with_cap(learner, state, context, phase, previous):
         'Loss/value_function': value_loss,
         'Policy/cap_mode': 1.0 if cfg.cap_mode == 'hard' else 2.0,
         'Policy/grad_median': median.detach(),
-        'Policy/grad_p99': torch.quantile(norms, 0.99).detach(),
-        'Policy/grad_p995': torch.quantile(norms, 0.995).detach(),
-        'Policy/grad_max_over_median': (norms.max() / median).detach(),
+        'Policy/grad_p99': torch.quantile(raw_norms, 0.99).detach(),
+        'Policy/grad_p995': torch.quantile(raw_norms, 0.995).detach(),
+        'Policy/grad_max_over_median': (raw_norms.max() / median.clamp_min(1e-12)).detach(),
         'Policy/cap_weight_mean': weights.mean().detach(),
         'Policy/cap_binding': (weights < 0.999).float().mean().detach(),
-        'Policy/cap_removed_norm': (1 - (weights * norms).sum() / norms.sum().clamp_min(1e-12)).detach(),
+        'Policy/cap_removed_norm': (1 - (weights * weighted_norms).sum() / weighted_norms.sum().clamp_min(1e-12)).detach(),
+        'Policy/start_draw_is_mean': is_weight.mean().detach(),
+        'Policy/raw_grad_median': raw_norms.median().detach(),
     }
     result.update({f'Imagined_Reward/{name}': value / cfg.horizon
                    for name, value in zip(REWARD_NAMES, term_total)})
+    result['_raw_norms'] = raw_norms.detach()
     return result
 
 

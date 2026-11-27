@@ -138,15 +138,15 @@ class Learner(nn.Module):
     def _actor_history(self, rep, previous):
         return actor_observation(rep, previous, self.default_q, self.cfg.actor_obs)[:, None]
 
-    def improve(self, state, context, phase, previous):
+    def improve(self, state, context, phase, previous, is_weight=None):
         if self.cfg.cap_mode == 'off':
-            return self._improve_uncapped(state, context, phase, previous)
-        return improve_with_cap(self, state, context, phase, previous)
+            return self._improve_uncapped(state, context, phase, previous, is_weight=is_weight)
+        return improve_with_cap(self, state, context, phase, previous, is_weight=is_weight)
 
     def rollout_grads(self, state, context, phase, previous, noise='none', sigma=0.0):
         return _rollout_grads(self, state, context, phase, previous, noise=noise, sigma=sigma)
 
-    def _improve_uncapped(self, state, context, phase, previous):
+    def _improve_uncapped(self, state, context, phase, previous, is_weight=None):
         cfg = self.cfg
         self.actor.train()
         self.dynamics.train()
@@ -158,6 +158,10 @@ class Learner(nn.Module):
         survival = torch.ones_like(ret)
         term_total = state.new_zeros(len(REWARD_NAMES))
         rollout = []
+        if is_weight is None:
+            is_weight = ret.new_ones(ret.shape)
+        else:
+            is_weight = is_weight.detach().reshape(-1).to(dtype=ret.dtype)
         for t in range(cfg.horizon):
             world_goal, actor_goal = goals_from_reference(
                 self.reference, phase, aux[..., :3], aux[..., 3:7], cfg.goal_frames, cfg.goal_stride)
@@ -183,7 +187,7 @@ class Learner(nn.Module):
         self.critic.requires_grad_(False)
         bootstrap = self.critic(self._critic_features(rep, world_goal, context)).clamp(max=self.value_max)
         ret = ret + cfg.gamma ** cfg.horizon * survival * bootstrap
-        objective = ret + cfg.entropy_alpha * entropy_return
+        objective = (ret + cfg.entropy_alpha * entropy_return) * is_weight
         actor_grad = _step(self.actor_opt, -objective.mean(), self.actor.parameters(),
                            cfg.grad_norm, cfg.actor_grad_value)
         features, rewards, dones = [torch.stack(column, 0) for column in zip(*rollout)]
@@ -199,6 +203,7 @@ class Learner(nn.Module):
                 returns[t] = (advantage + values[t]).clamp(max=self.value_max)
                 nxt = values[t]
         flat_features, flat_returns = features.flatten(0, 1).detach(), returns.flatten()
+        flat_is = is_weight.repeat(cfg.horizon)
         usable = (flat_returns.shape[0] // cfg.critic_minibatches) * cfg.critic_minibatches
         order = torch.randperm(usable, device=flat_returns.device)
         self.critic.requires_grad_(True)
@@ -206,7 +211,8 @@ class Learner(nn.Module):
         splits = order.view(cfg.critic_minibatches, -1)
         for _ in range(cfg.critic_epochs):
             for index in splits:
-                loss = (self.critic(flat_features[index]) - flat_returns[index]).square().mean()
+                err = (self.critic(flat_features[index]) - flat_returns[index]).square()
+                loss = (err * flat_is[index]).mean()
                 _step(self.critic_opt, loss, self.critic.parameters(), cfg.grad_norm)
                 value_loss = value_loss + loss.detach()
         value_loss = value_loss / (cfg.critic_epochs * cfg.critic_minibatches)
@@ -216,6 +222,7 @@ class Learner(nn.Module):
         term_total = term_total / cfg.horizon
         result = {'Policy/imagined_return': ret.detach().mean(), 'Policy/actor_grad_norm': actor_grad.detach(),
                   'Policy/entropy': entropy_return.detach().mean(), 'Policy/survival_at_horizon': survival.detach().mean(),
-                  'Loss/value_function': value_loss}
+                  'Loss/value_function': value_loss,
+                  'Policy/start_draw_is_mean': is_weight.mean().detach()}
         result.update({f'Imagined_Reward/{name}': value for name, value in zip(REWARD_NAMES, term_total)})
         return result

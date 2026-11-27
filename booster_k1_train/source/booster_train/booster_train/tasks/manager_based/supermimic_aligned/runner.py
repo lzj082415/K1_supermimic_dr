@@ -11,12 +11,13 @@ from .learner import Learner
 from .models import Actor, Critic, Dynamics
 from .replay import Replay
 from .cap import fit_softcap, grad_norm, save_softcap
+from .start_draw import StartDrawTable, sample_start_draw
 from .representation import (
     actor_obs_dim, actor_observation, aux_state, full_state, goals_from_reference,
     normalize_context, represent, termination_probability,
 )
 from booster_train.tasks.manager_based.supermimic_legacy import sim_mdp
-from booster_train.tasks.manager_based.supermimic_legacy.math_utils import angle
+from booster_train.tasks.manager_based.supermimic_legacy.math_utils import angle, conjugate, rotate
 from booster_train.tasks.manager_based.supermimic_legacy.rewards import REWARD_NAMES
 
 
@@ -67,6 +68,17 @@ class AlignedRunner:
         self.recent_return, self.recent_length, self.recent_normalized = (deque(maxlen=100) for _ in range(3))
         self.ratio = Ratio(cfg.updates_per_vector_step)
         self.steps = 0
+        self.start_draw_table = None
+        if cfg.start_draw:
+            self.start_draw_table = StartDrawTable(
+                quantiles=cfg.start_draw_quantiles, q_clip=cfg.start_draw_q_clip,
+                ema_updates=cfg.start_draw_table_ema_updates, norm_clip=cfg.start_draw_norm_clip,
+                device=self.device)
+        if cfg.model_ranked_reset:
+            sampler = env.command_manager.get_term('motion').return_sampler
+            sampler.enable_model_ranked(
+                hard_frac=cfg.model_rank_hard_frac,
+                no_reset_tail=cfg.model_rank_no_reset_tail)
         env.action_manager.get_term('joint_pos').cfg.noise_std = 0.
 
     def _normalize_context(self, context):
@@ -259,6 +271,66 @@ class AlignedRunner:
             numbers['Policy/real_action_std'] = log_std.exp().mean().item()
         return numbers
 
+    def _reference_state(self, phase):
+        """Build K1 gencoord state at motion-library frames (body ang vel)."""
+        ref = self.reference
+        frame = ref.at(phase)
+        root = ref.root
+        quat = frame['r'][:, root]
+        ang_b = rotate(conjugate(quat), frame['w'][:, root])
+        return torch.cat((frame['p'][:, root], quat, frame['q'], frame['v'][:, root], ang_b, frame['dq']), -1)
+
+    @torch.no_grad()
+    def rank_motion_bins(self):
+        """Paper §IV-C: score every 1s bin by imagined return; update hard set."""
+        cfg = self.cfg
+        ref = self.reference
+        sampler = self.env.command_manager.get_term('motion').return_sampler
+        n_bins = ref.num_bins
+        scores = torch.empty(n_bins, device=self.device)
+        context_dim = self.env._sm_context.shape[-1]
+        joints = self.previous_action.shape[-1]
+        horizon = int(cfg.model_rank_horizon)
+        chunk = int(cfg.model_rank_batch)
+        self.actor.eval()
+        self.dynamics.eval()
+        self.critic.eval()
+        for start in range(0, n_bins, chunk):
+            ids = torch.arange(start, min(start + chunk, n_bins), device=self.device)
+            phase = ref.bin_start[ids].clone()
+            state = self._reference_state(phase)
+            context = torch.zeros(ids.numel(), context_dim, device=self.device)
+            previous = torch.zeros(ids.numel(), joints, device=self.device)
+            aux, rep = aux_state(state), represent(state)
+            ret = state.new_zeros(state.shape[0])
+            survival = torch.ones_like(ret)
+            for t in range(horizon):
+                world_goal, actor_goal = goals_from_reference(
+                    ref, phase, aux[..., :3], aux[..., 3:7], cfg.goal_frames, cfg.goal_stride)
+                history = actor_observation(rep, previous, self.default_q, cfg.actor_obs)[:, None]
+                action = self.actor(history, actor_goal)
+                next_aux, next_rep, reward, done, _ = self.learner.imagined_step(
+                    aux, rep, action, previous, context, phase)
+                discount = cfg.gamma ** t * survival
+                ret = ret + discount * reward
+                survival = survival * (1 - done)
+                phase = torch.minimum(phase + 1, ref.last_frame_of(phase))
+                aux, rep, previous = next_aux, next_rep, action
+            world_goal, _ = goals_from_reference(
+                ref, phase, aux[..., :3], aux[..., 3:7], cfg.goal_frames, cfg.goal_stride)
+            bootstrap = self.critic(self.learner._critic_features(rep, world_goal, context)).clamp(
+                max=self.learner.value_max)
+            scores[ids] = ret + (cfg.gamma ** horizon) * survival * bootstrap
+        sampler.set_hard_from_imagined(scores)
+        hard = int(sampler.hard_mask.sum()) if sampler.hard_mask is not None else 0
+        print(f'[INFO] Model-ranked resets at step {self.steps}: '
+              f'hard_bins={hard}/{n_bins} mean_score={float(scores.mean()):.4f}', flush=True)
+        self.actor.train()
+        self.dynamics.train()
+        self.critic.train()
+        return {'Reset/hard_bins': float(hard), 'Reset/mean_imagined': float(scores.mean()),
+                'Reset/hard_frac_realized': hard / max(n_bins, 1)}
+
     def learn(self, report):
         cfg = self.cfg
         started = time.perf_counter()
@@ -266,6 +338,8 @@ class AlignedRunner:
         world_time_total = policy_time_total = 0.
         learn_cycles = 0
         last_log = time.perf_counter()
+        if cfg.model_ranked_reset:
+            update_rows.append(self.rank_motion_bins())
         while self.steps < cfg.iterations:
             begin = time.perf_counter()
             real_rows.append(self.collect())
@@ -283,13 +357,35 @@ class AlignedRunner:
                 world_time += time.perf_counter() - tick
                 tick = time.perf_counter()
                 for _batch in range(cfg.policy_batches):
-                    seeds = self.replay.sample_seeds(cfg.policy_batch_size, self.device)
-                    update_rows.append(self._numbers(self.learner.improve(
-                        seeds['state'], seeds['context'], seeds['phase'], seeds['prev_action'])))
+                    if cfg.start_draw and self.start_draw_table is not None:
+                        seeds = sample_start_draw(
+                            self.replay, self.learner, cfg.policy_batch_size, self.device,
+                            self.start_draw_table, cfg.start_draw_candidates_mult)
+                        is_weight = seeds['is_weight']
+                        quantile = seeds['quantile']
+                    else:
+                        seeds = self.replay.sample_seeds(cfg.policy_batch_size, self.device)
+                        is_weight = None
+                        quantile = None
+                    metrics = self.learner.improve(
+                        seeds['state'], seeds['context'], seeds['phase'], seeds['prev_action'],
+                        is_weight=is_weight)
+                    if (cfg.start_draw and self.start_draw_table is not None
+                            and quantile is not None and '_raw_norms' in metrics):
+                        raw = metrics.pop('_raw_norms')
+                        median = raw.median().clamp_min(1e-12)
+                        self.start_draw_table.update(quantile, raw, median)
+                        metrics['Policy/start_draw_table_max'] = float(self.start_draw_table.rates().max())
+                    elif '_raw_norms' in metrics:
+                        metrics.pop('_raw_norms')
+                    update_rows.append(self._numbers(metrics))
                 policy_time += time.perf_counter() - tick
             world_time_total += world_time
             policy_time_total += policy_time
             learn_cycles += learned
+            if (cfg.model_ranked_reset and self.steps > 0
+                    and self.steps % cfg.model_rank_interval == 0):
+                update_rows.append(self.rank_motion_bins())
             if self.steps % cfg.log_interval == 0 or self.steps == cfg.iterations:
                 row = _mean_rows(real_rows)
                 if update_rows:

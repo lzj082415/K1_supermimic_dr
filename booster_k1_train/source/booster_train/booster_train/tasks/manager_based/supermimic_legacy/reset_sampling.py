@@ -1,4 +1,8 @@
-"""One-second return sampling with the reproduction's EMA and truncation handling."""
+"""One-second return sampling with the reproduction's EMA and truncation handling.
+
+When ``model_ranked`` is enabled, the hard set is supplied by WM+critic imagined
+returns (paper §IV-C) instead of episode-return softmax.
+"""
 import torch
 
 
@@ -24,8 +28,54 @@ class ReturnSampler:
         self.past_weights = torch.full_like(self.returns, 1/self.bins)
         self.visits = torch.zeros_like(self.returns)
         self.ema, self.memory_ema = ema, memory_ema
+        self.model_ranked = False
+        self.hard_mask = None
+        self.past_hard = torch.full_like(self.returns, 1/self.bins)
+        self.no_reset_tail = 0
+        self.hard_frac = 0.05
+
+    def enable_model_ranked(self, hard_frac=0.05, no_reset_tail=50, memory_ema=None):
+        self.model_ranked = True
+        self.hard_frac = float(hard_frac)
+        self.no_reset_tail = int(no_reset_tail)
+        if memory_ema is not None:
+            self.memory_ema = float(memory_ema)
+        self.hard_mask = torch.zeros(self.bins, dtype=torch.bool, device=self.returns.device)
+        self.past_hard = torch.full_like(self.returns, 1 / max(self.bins, 1))
+
+    @torch.no_grad()
+    def set_hard_from_imagined(self, imagined_returns):
+        """Mark the lowest ``hard_frac`` bins by imagined return as the hard set."""
+        if imagined_returns.numel() != self.bins:
+            raise ValueError(f'expected {self.bins} bin scores, got {imagined_returns.numel()}')
+        k = max(1, int(round(self.bins * self.hard_frac)))
+        # kthvalue: k-th smallest (1-indexed)
+        thresh = torch.kthvalue(imagined_returns, k).values
+        hard = imagined_returns <= thresh
+        # Prefer bins that still leave enough of the clip after the start frame.
+        if self.no_reset_tail > 0 and self.library is not None:
+            last = self.library.clip_last[self.library.bin_clip]
+            usable = (last - self.bin_start) >= self.no_reset_tail
+            if bool(usable.any()):
+                hard = hard & usable
+                if not bool(hard.any()):
+                    # Fall back to lowest-k among usable bins.
+                    scores = imagined_returns.masked_fill(~usable, imagined_returns.new_tensor(float('inf')))
+                    idx = scores.topk(k, largest=False).indices
+                    hard = torch.zeros_like(hard)
+                    hard[idx] = True
+        self.hard_mask = hard
+        self.past_hard.lerp_(hard.float(), self.memory_ema)
 
     def probabilities(self, update_memory=False):
+        if self.model_ranked:
+            if self.hard_mask is None or not bool(self.hard_mask.any()):
+                return torch.full((self.bins,), 1 / max(self.bins, 1), device=self.returns.device)
+            hard = self.hard_mask.float()
+            hard = hard / hard.sum().clamp_min(1e-12)
+            past = self.past_hard / self.past_hard.sum().clamp_min(1e-12)
+            p = .5 / self.bins + .4 * hard + .1 * past
+            return p / p.sum()
         current = torch.softmax(-25*self.returns/self.maximum_return, 0)
         if update_memory:
             self.past_weights.lerp_(current, self.memory_ema)
@@ -35,15 +85,34 @@ class ReturnSampler:
     def sample(self, count):
         bins = torch.multinomial(self.probabilities(True), count, replacement=True)
         width = (self.bin_end[bins]-self.bin_start[bins]).clamp(min=1)
-        frame = self.bin_start[bins]+(torch.rand(count, device=bins.device)*width.float()).long()
+        if self.no_reset_tail > 0 and self.library is not None:
+            last = self.library.clip_last[self.library.bin_clip[bins]]
+            # Keep at least no_reset_tail frames after the start (paper: last 50).
+            max_start = (last - self.no_reset_tail).clamp_min(self.bin_start[bins])
+            span = (max_start - self.bin_start[bins] + 1).clamp(min=1)
+            frame = self.bin_start[bins] + (torch.rand(count, device=bins.device) * span.float()).long()
+            frame = torch.minimum(frame, max_start)
+        else:
+            frame = self.bin_start[bins]+(torch.rand(count, device=bins.device)*width.float()).long()
         if self.library is None:
             return frame.clamp_max(self.frames-3)
         last = self.library.last_frame_of(frame)
         start = self.library.clip_start[self.library.frame_clip[frame]]
+        if self.no_reset_tail > 0:
+            last = (last - self.no_reset_tail + 1).clamp_min(start)
         return torch.minimum(frame, (last-2).clamp_min(start)).clamp_min(start)
 
     @torch.no_grad()
     def update(self, phases, returns):
+        if self.model_ranked:
+            # Hard set comes from WM rankings; keep visit stats only.
+            if self.library is None:
+                ids = (phases//self.bin_frames).clamp_max(self.bins-1)
+            else:
+                ids = self.library.bin_of_frame(phases)
+            counts = torch.zeros_like(self.visits).scatter_add_(0, ids, torch.ones_like(returns))
+            self.visits += counts
+            return
         if self.library is None:
             ids = (phases//self.bin_frames).clamp_max(self.bins-1)
         else:
@@ -55,11 +124,22 @@ class ReturnSampler:
         self.visits += counts
 
     def state_dict(self):
-        return {key: getattr(self, key) for key in ('returns', 'visits', 'past_weights')}
+        data = {key: getattr(self, key) for key in ('returns', 'visits', 'past_weights')}
+        data['model_ranked'] = self.model_ranked
+        data['past_hard'] = self.past_hard
+        data['hard_mask'] = self.hard_mask
+        data['no_reset_tail'] = self.no_reset_tail
+        data['hard_frac'] = self.hard_frac
+        return data
 
     def load_state_dict(self, values):
         for key, value in values.items():
-            getattr(self, key).copy_(value)
+            if key in ('model_ranked', 'no_reset_tail', 'hard_frac'):
+                setattr(self, key, value)
+            elif key == 'hard_mask':
+                self.hard_mask = None if value is None else value.to(self.returns.device)
+            elif hasattr(self, key) and torch.is_tensor(getattr(self, key)):
+                getattr(self, key).copy_(value)
 
 
 class EpisodeReturnTracker:

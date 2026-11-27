@@ -68,6 +68,20 @@ class AlignedCfg:
     softcap_json: str | None = None
     # Optional scale so the weighted update has a prescribed mean weight.
     cap_target_mean: float | None = None
+    # Paper §IV-B: draw imagination starts by predicted gradient norm.
+    start_draw: bool = False
+    start_draw_candidates_mult: int = 8
+    start_draw_quantiles: int = 32
+    start_draw_table_ema_updates: int = 200
+    start_draw_q_clip: float = 30.0
+    start_draw_norm_clip: float = 30.0
+    # Paper §IV-C: rank motion bins by WM+critic imagined return for resets.
+    model_ranked_reset: bool = False
+    model_rank_interval: int = 2000
+    model_rank_horizon: int = 32
+    model_rank_hard_frac: float = 0.05
+    model_rank_no_reset_tail: int = 50
+    model_rank_batch: int = 4096
 
     def validate(self):
         if self.history_length != 1:
@@ -99,6 +113,24 @@ class AlignedCfg:
             raise ValueError('cap_target_mean must be positive')
         if self.cap_mode != 'off' and self.entropy_alpha > 0:
             raise ValueError('cap/softcap currently requires entropy_alpha == 0')
+        if self.start_draw_candidates_mult < 1:
+            raise ValueError('start_draw_candidates_mult must be >= 1')
+        if self.start_draw_quantiles < 2:
+            raise ValueError('start_draw_quantiles must be >= 2')
+        if self.start_draw_table_ema_updates < 1:
+            raise ValueError('start_draw_table_ema_updates must be >= 1')
+        if self.start_draw_q_clip < 1:
+            raise ValueError('start_draw_q_clip must be >= 1')
+        if self.start_draw_norm_clip <= 0:
+            raise ValueError('start_draw_norm_clip must be positive')
+        if not 0 < self.model_rank_hard_frac < 1:
+            raise ValueError('model_rank_hard_frac must lie in (0, 1)')
+        if self.model_rank_interval < 1 or self.model_rank_horizon < 1:
+            raise ValueError('model_rank_interval/horizon must be positive')
+        if self.model_rank_no_reset_tail < 0:
+            raise ValueError('model_rank_no_reset_tail must be nonnegative')
+        if self.model_rank_batch < 1:
+            raise ValueError('model_rank_batch must be positive')
 
     def smoke(self):
         self.num_envs = 4

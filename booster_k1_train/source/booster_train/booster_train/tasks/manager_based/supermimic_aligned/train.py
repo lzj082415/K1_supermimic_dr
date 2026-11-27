@@ -51,6 +51,12 @@ def main():
     parser.add_argument('--calib_output', type=Path)
     parser.add_argument('--compile_mode', choices=('off', 'default', 'reduce-overhead'),
                         help='Override cfg.compile_mode; use off to debug the second pass')
+    parser.add_argument('--learning_rate', type=float,
+                        help='Override cfg.learning_rate (paper Ours uses 4e-4 = 2x baseline)')
+    parser.add_argument('--start_draw', action='store_true',
+                        help='Paper §IV-B: draw imagination starts by predicted grad norm')
+    parser.add_argument('--model_ranked_reset', action='store_true',
+                        help='Paper §IV-C: rank motion bins with WM+critic for resets')
     parser.add_argument('--eval', action='store_true',
                         help='Deterministic full-clip evaluation from --checkpoint; no training')
     parser.add_argument('--eval_output', type=Path)
@@ -108,6 +114,12 @@ def main():
             cfg.cap_target_mean = args.cap_target_mean
         if args.compile_mode is not None:
             cfg.compile_mode = None if args.compile_mode == 'off' else args.compile_mode
+        if args.learning_rate is not None:
+            cfg.learning_rate = float(args.learning_rate)
+        if args.start_draw:
+            cfg.start_draw = True
+        if args.model_ranked_reset:
+            cfg.model_ranked_reset = True
         if args.log_std_max is not None:
             cfg.log_std_max = args.log_std_max
         if args.init_action_std is not None:
@@ -167,9 +179,10 @@ def main():
                 raise ValueError(f'--iterations {cfg.iterations} must exceed checkpoint step {runner.steps}')
         write_status(state='running', num_envs=cfg.num_envs, iterations=cfg.iterations,
                      stochastic=cfg.stochastic_policy, updates_per_step=cfg.updates_per_vector_step,
-                     compile_mode=cfg.compile_mode,
+                     compile_mode=cfg.compile_mode, learning_rate=cfg.learning_rate,
                      actuator_delay_steps=list(cfg.actuator_delay_steps),
                      actor_obs=cfg.actor_obs, cap_mode=cfg.cap_mode,
+                     start_draw=cfg.start_draw, model_ranked_reset=cfg.model_ranked_reset,
                      resume_from=str(args.checkpoint) if args.checkpoint is not None else None)
         if args.eval:
             report = runner.evaluate(args.eval_max_steps)
@@ -231,7 +244,14 @@ def supervise():
         return code if code > 0 else 128 - code
     status_file = args.output.resolve() / 'status.json'
     status = json.loads(status_file.read_text()) if status_file.exists() else {}
-    return {'complete': 0, 'stopped_by_user': 130, 'failed': 1}.get(status.get('state'), 1)
+    # calibrated / evaluated are successful non-training exits
+    return {
+        'complete': 0,
+        'calibrated': 0,
+        'evaluated': 0,
+        'stopped_by_user': 130,
+        'failed': 1,
+    }.get(status.get('state'), 1)
 
 
 if __name__ == '__main__':
