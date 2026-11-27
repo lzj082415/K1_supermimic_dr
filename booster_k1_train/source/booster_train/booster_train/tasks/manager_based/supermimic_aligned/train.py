@@ -57,6 +57,10 @@ def main():
                         help='Paper §IV-B: draw imagination starts by predicted grad norm')
     parser.add_argument('--model_ranked_reset', action='store_true',
                         help='Paper §IV-C: rank motion bins with WM+critic for resets')
+    parser.add_argument('--grad_kf', action='store_true',
+                        help='After cap: isotropic Kalman fuse of per-rollout action grads')
+    parser.add_argument('--grad_kf_r_min', type=float,
+                        help='KF measurement-noise floor (default 1e-6)')
     parser.add_argument('--eval', action='store_true',
                         help='Deterministic full-clip evaluation from --checkpoint; no training')
     parser.add_argument('--eval_output', type=Path)
@@ -120,6 +124,10 @@ def main():
             cfg.start_draw = True
         if args.model_ranked_reset:
             cfg.model_ranked_reset = True
+        if args.grad_kf:
+            cfg.grad_kf = True
+        if args.grad_kf_r_min is not None:
+            cfg.grad_kf_r_min = float(args.grad_kf_r_min)
         if args.log_std_max is not None:
             cfg.log_std_max = args.log_std_max
         if args.init_action_std is not None:
@@ -183,6 +191,7 @@ def main():
                      actuator_delay_steps=list(cfg.actuator_delay_steps),
                      actor_obs=cfg.actor_obs, cap_mode=cfg.cap_mode,
                      start_draw=cfg.start_draw, model_ranked_reset=cfg.model_ranked_reset,
+                     grad_kf=cfg.grad_kf,
                      resume_from=str(args.checkpoint) if args.checkpoint is not None else None)
         if args.eval:
             report = runner.evaluate(args.eval_max_steps)

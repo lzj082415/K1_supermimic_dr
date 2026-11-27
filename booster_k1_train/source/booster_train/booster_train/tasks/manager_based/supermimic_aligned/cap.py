@@ -159,6 +159,25 @@ def grad_norm(grads):
     return torch.stack([g.flatten(1).norm(dim=1) for g in grads], 0).square().sum(0).sqrt()
 
 
+def kalman_fuse_weights(z, r_min=1e-6):
+    """Isotropic batch-KF weights for capped action-grad observations.
+
+    ``z``: (B, D) stacked capped grads.  Measurement noise
+    ``R_b = ||z_b - mean||^2 / D + r_min``; precision weights sum to 1.
+    """
+    if z.ndim != 2:
+        raise ValueError(f'expected z shape (B, D), got {tuple(z.shape)}')
+    batch, dim = z.shape
+    if batch == 0:
+        return z.new_empty(0)
+    if batch == 1:
+        return z.new_ones(1)
+    mean = z.mean(0, keepdim=True)
+    resid = (z - mean).square().sum(-1) / max(dim, 1)
+    precision = 1.0 / (resid + float(r_min))
+    return precision / precision.sum().clamp_min(1e-12)
+
+
 # --------------------------------------------------------------------------- capped update
 def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
     cfg = learner.cfg
@@ -224,10 +243,29 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
     weights, median = cap_weights(weighted_norms, cfg, getattr(learner, 'softcap', None))
     scale = weights * is_weight
 
+    omega = None
+    kf_metrics = {}
+    if getattr(cfg, 'grad_kf', False):
+        # z_b = concat_t(scale_b * g_b^t); KF precision weights replace uniform 1/B.
+        stacked = torch.cat([scale[:, None] * g.detach() for g in grads], dim=-1)
+        omega = kalman_fuse_weights(stacked, r_min=cfg.grad_kf_r_min)
+        # Entropy of omega relative to log B (1 = uniform).
+        log_b = math.log(max(omega.numel(), 2))
+        kf_metrics = {
+            'Policy/grad_kf_entropy': -(omega * omega.clamp_min(1e-12).log()).sum() / log_b,
+            'Policy/grad_kf_omega_max': omega.max().detach(),
+            'Policy/grad_kf_resid_med': (stacked - stacked.mean(0)).square().sum(-1).median().detach()
+            / max(stacked.shape[-1], 1),
+        }
+
     learner.actor_opt.zero_grad(set_to_none=True)
     for t in range(cfg.horizon):
         action = _action(learner.actor, histories[t], goals[t], noises[t])
-        loss = -(scale[:, None] * grads[t].detach() * action).sum(-1).mean()
+        per = -(scale[:, None] * grads[t].detach() * action).sum(-1)
+        if omega is None:
+            loss = per.mean()
+        else:
+            loss = (omega * per).sum()
         loss.backward()
     params = [p for p in learner.actor.parameters() if p.requires_grad]
     actor_grad = nn.utils.clip_grad_norm_(params, cfg.grad_norm)
@@ -283,6 +321,7 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
         'Policy/start_draw_is_mean': is_weight.mean().detach(),
         'Policy/raw_grad_median': raw_norms.median().detach(),
     }
+    result.update(kf_metrics)
     result.update({f'Imagined_Reward/{name}': value / cfg.horizon
                    for name, value in zip(REWARD_NAMES, term_total)})
     result['_raw_norms'] = raw_norms.detach()

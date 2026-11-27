@@ -82,6 +82,9 @@ class AlignedCfg:
     model_rank_hard_frac: float = 0.05
     model_rank_no_reset_tail: int = 50
     model_rank_batch: int = 4096
+    # After cap: isotropic Kalman fusion of per-rollout capped action grads.
+    grad_kf: bool = False
+    grad_kf_r_min: float = 1e-6
 
     def validate(self):
         if self.history_length != 1:
@@ -131,6 +134,10 @@ class AlignedCfg:
             raise ValueError('model_rank_no_reset_tail must be nonnegative')
         if self.model_rank_batch < 1:
             raise ValueError('model_rank_batch must be positive')
+        if self.grad_kf and self.cap_mode == 'off':
+            raise ValueError('grad_kf requires cap_mode hard or soft')
+        if self.grad_kf_r_min <= 0:
+            raise ValueError('grad_kf_r_min must be positive')
 
     def smoke(self):
         self.num_envs = 4
