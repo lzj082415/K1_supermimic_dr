@@ -24,7 +24,7 @@ from torch import nn
 from booster_train.tasks.manager_based.supermimic_legacy.rewards import REWARD_NAMES
 
 from .representation import aux_state, goals_from_reference, represent
-
+from .rho_table import estimate_rho, stack_action_grads
 
 # --------------------------------------------------------------------------- weights
 def hard_weights(norms, k=10.0):
@@ -198,6 +198,19 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
     else:
         is_weight = is_weight.detach().reshape(-1).to(dtype=ret.dtype)
 
+    # Start-state critic value for ρ-table row indexing.
+    with torch.no_grad():
+        world_goal0, _ = goals_from_reference(
+            learner.reference, phase, aux[..., :3], aux[..., 3:7],
+            cfg.goal_frames, cfg.goal_stride)
+        start_values = learner.critic(
+            learner._critic_features(rep, world_goal0, context)).clamp(max=learner.value_max)
+
+    seed_state = state
+    seed_context = context
+    seed_phase = phase
+    seed_previous = previous
+
     for t in range(cfg.horizon):
         world_goal, actor_goal = goals_from_reference(
             learner.reference, phase, aux[..., :3], aux[..., 3:7],
@@ -242,6 +255,56 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
     weighted_norms = raw_norms * is_weight
     weights, median = cap_weights(weighted_norms, cfg, getattr(learner, 'softcap', None))
     scale = weights * is_weight
+
+    rho_hat = None
+    rho_metrics = {}
+    probe_pack = None
+    rho_table = getattr(learner, 'rho_table', None)
+    if getattr(cfg, 'rho_table', False) and rho_table is not None:
+        # Predict with the *old* table, then optionally probe for an EMA update later.
+        rho_hat = rho_table.lookup(start_values, raw_norms, median)
+        scale = scale * rho_hat
+        rho_metrics = {
+            'Policy/rho_hat_mean': rho_hat.mean().detach(),
+            'Policy/rho_hat_min': rho_hat.min().detach(),
+            'Policy/start_value_mean': start_values.mean().detach(),
+        }
+        probe_every = max(1, int(getattr(cfg, 'rho_probe_interval', 1)))
+        if learner.updates % probe_every == 0:
+            batch = int(raw_norms.shape[0])
+            probe_n = min(int(cfg.rho_probe_size), batch)
+            probe_idx = torch.randperm(batch, device=raw_norms.device)[:probe_n]
+            # Two independent noisy imaginations under the same policy → ρ.
+            if cfg.stochastic_policy:
+                # Main rollout already sampled once; second pass redraws Gaussian noise.
+                g1 = [g.detach() for g in grads]
+                g1_stack = stack_action_grads(g1)[probe_idx]
+                g2 = rollout_grads(
+                    learner, seed_state[probe_idx], seed_context[probe_idx],
+                    seed_phase[probe_idx], seed_previous[probe_idx],
+                    noise='none', sigma=0.0)
+            else:
+                # Deterministic actor: probe with independent action noise draws.
+                sigma = float(cfg.action_noise_std)
+                g1 = rollout_grads(
+                    learner, seed_state[probe_idx], seed_context[probe_idx],
+                    seed_phase[probe_idx], seed_previous[probe_idx],
+                    noise='act', sigma=sigma)
+                g1_stack = stack_action_grads([g.detach() for g in g1])
+                g2 = rollout_grads(
+                    learner, seed_state[probe_idx], seed_context[probe_idx],
+                    seed_phase[probe_idx], seed_previous[probe_idx],
+                    noise='act', sigma=sigma)
+            rho = estimate_rho(
+                g1_stack, stack_action_grads([g.detach() for g in g2]))
+            probe_pack = {
+                'values': start_values[probe_idx].detach(),
+                'norms': raw_norms[probe_idx].detach(),
+                'median': median.detach(),
+                'rho': rho.detach(),
+            }
+            rho_metrics['Policy/rho_probe_mean'] = rho.mean().detach()
+            rho_metrics['Policy/rho_probe_min'] = rho.min().detach()
 
     omega = None
     kf_metrics = {}
@@ -303,6 +366,12 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
     for parameter in learner.dynamics.parameters():
         parameter.requires_grad_(True)
 
+    if probe_pack is not None and rho_table is not None:
+        # Table update after the actor/critic step; prediction above used the old table.
+        rho_table.update(
+            probe_pack['values'], probe_pack['norms'], probe_pack['median'], probe_pack['rho'])
+        rho_metrics['Policy/rho_table_filled'] = torch.isfinite(rho_table.table).float().mean().detach()
+
     learner.updates += 1
     result = {
         'Policy/imagined_return': ret.detach().mean(),
@@ -322,6 +391,7 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
         'Policy/raw_grad_median': raw_norms.median().detach(),
     }
     result.update(kf_metrics)
+    result.update(rho_metrics)
     result.update({f'Imagined_Reward/{name}': value / cfg.horizon
                    for name, value in zip(REWARD_NAMES, term_total)})
     result['_raw_norms'] = raw_norms.detach()

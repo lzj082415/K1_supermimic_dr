@@ -85,6 +85,13 @@ class AlignedCfg:
     # After cap: isotropic Kalman fusion of per-rollout capped action grads.
     grad_kf: bool = False
     grad_kf_r_min: float = 1e-6
+    # Repeatability table: w = ρ̂(V, log10(G/med)) × cap; Gaussian probe.
+    rho_table: bool = False
+    rho_probe_size: int = 512
+    rho_probe_interval: int = 1
+    rho_table_ema: float = 0.05
+    rho_v_max: float = 10.0
+    rho_v_bins: int = 8
 
     def validate(self):
         if self.history_length != 1:
@@ -138,6 +145,20 @@ class AlignedCfg:
             raise ValueError('grad_kf requires cap_mode hard or soft')
         if self.grad_kf_r_min <= 0:
             raise ValueError('grad_kf_r_min must be positive')
+        if self.rho_table and self.cap_mode == 'off':
+            raise ValueError('rho_table requires cap_mode hard or soft')
+        # Gaussian policy: probe uses independent samples. Deterministic: needs act noise.
+        if self.rho_table and not self.stochastic_policy and self.action_noise_std <= 0:
+            raise ValueError(
+                'rho_table with a deterministic policy requires action_noise_std > 0')
+        if self.rho_probe_size < 1:
+            raise ValueError('rho_probe_size must be positive')
+        if self.rho_probe_interval < 1:
+            raise ValueError('rho_probe_interval must be positive')
+        if not 0 < self.rho_table_ema <= 1:
+            raise ValueError('rho_table_ema must lie in (0, 1]')
+        if self.rho_v_max <= 0 or self.rho_v_bins < 1:
+            raise ValueError('invalid rho_v_max / rho_v_bins')
 
     def smoke(self):
         self.num_envs = 4
@@ -157,6 +178,7 @@ class AlignedCfg:
         self.critic_epochs = 1
         self.critic_minibatches = 2
         self.compile_mode = None
+        self.rho_probe_size = min(self.rho_probe_size, self.policy_batch_size)
         return self
 
     @property

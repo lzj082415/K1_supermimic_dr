@@ -1,0 +1,140 @@
+"""Repeatability ρ table over critic value × log10(G / median).
+
+Rows: V clamped to [0, v_max], ``v_bins`` equal-width bins.
+Cols: fixed log10(G/median) edges at -0.5, 0, 0.5, 1.0 (5 bins).
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+
+
+LOG10_EDGES = (-0.5, 0.0, 0.5, 1.0)
+
+
+def stack_action_grads(grads):
+    """Stack per-timestep action grads into (B, H*A)."""
+    return torch.cat([g.flatten(1) for g in grads], dim=-1)
+
+
+def estimate_rho(g1, g2):
+    """Per-sample repeatability from two stacked action-grad vectors.
+
+    μ = (g1+g2)/2,  N = ||g1-g2||²/2,  S = max(||μ||² - N/2, 0),
+    ρ = S / (S + N + 1e-8).
+    """
+    mu = 0.5 * (g1 + g2)
+    noise = (g1 - g2).square().sum(-1) * 0.5
+    signal = (mu.square().sum(-1) - 0.5 * noise).clamp_min(0.0)
+    return signal / (signal + noise + 1e-8)
+
+
+def value_row_ids(values, v_max=10.0, v_bins=8):
+    """Map critic values to row indices in ``[0, v_bins)``."""
+    width = float(v_max) / int(v_bins)
+    clamped = values.detach().float().clamp(0.0, float(v_max))
+    # Top edge maps into the last bin.
+    rows = (clamped / width).long().clamp(0, int(v_bins) - 1)
+    return rows
+
+
+def logg_col_ids(norms, median):
+    """Map G / median into the 5 fixed log10 columns."""
+    ratio = norms.detach().float() / median.detach().float().clamp_min(1e-12)
+    log_ratio = torch.log10(ratio.clamp_min(1e-12))
+    # bucketize with edges (-0.5, 0, 0.5, 1): 5 bins
+    edges = torch.tensor(LOG10_EDGES, device=log_ratio.device, dtype=log_ratio.dtype)
+    # right=True → bins (-inf,-0.5], (-0.5,0], (0,0.5], (0.5,1], (1,inf) adjusted:
+    # first boundary strictly greater than x → matches [lo, hi) style for our edges.
+    return torch.bucketize(log_ratio, edges, right=True).clamp(0, 4)
+
+
+class RepeatabilityTable:
+    def __init__(self, v_bins=8, v_max=10.0, ema=0.05, init_value=0.9, device='cpu'):
+        self.v_bins = int(v_bins)
+        self.v_max = float(v_max)
+        self.ema = float(ema)
+        self.init_value = float(init_value)
+        self.cols = 5
+        self.device = torch.device(device)
+        # Prior fill; NaN cells (if any) still fall back to column / global mean.
+        self.table = torch.full(
+            (self.v_bins, self.cols), self.init_value, device=self.device)
+        self.counts = torch.zeros((self.v_bins, self.cols), device=self.device)
+        self.updates = 0
+
+    def _filled_mean(self, values):
+        mask = torch.isfinite(values)
+        if not bool(mask.any()):
+            return values.new_tensor(1.0)
+        return values[mask].mean()
+
+    @torch.no_grad()
+    def lookup(self, values, norms, median):
+        """Predict ρ̂ for each sample from the current table (with fallbacks)."""
+        rows = value_row_ids(values, self.v_max, self.v_bins)
+        cols = logg_col_ids(norms, median)
+        pred = self.table[rows, cols].clone()
+        missing = ~torch.isfinite(pred)
+        if bool(missing.any()):
+            col_means = []
+            for c in range(self.cols):
+                col_means.append(self._filled_mean(self.table[:, c]))
+            col_means = torch.stack(col_means)
+            global_mean = self._filled_mean(self.table)
+            fallback = col_means[cols]
+            # Empty column → global mean.
+            empty_col = ~torch.isfinite(self.table).any(0)
+            if bool(empty_col.any()):
+                fallback = torch.where(empty_col[cols], global_mean, fallback)
+            pred = torch.where(missing, fallback, pred)
+        return pred.clamp(0.0, 1.0)
+
+    @torch.no_grad()
+    def update(self, values, norms, median, rho):
+        """EMA-update cells; average duplicate (row,col) hits in this batch first."""
+        if rho.numel() == 0:
+            return
+        rows = value_row_ids(values, self.v_max, self.v_bins)
+        cols = logg_col_ids(norms, median)
+        rho = rho.detach().float().reshape(-1).to(self.device)
+        rows = rows.to(self.device)
+        cols = cols.to(self.device)
+        # Aggregate mean ρ per cell for this batch.
+        flat = rows * self.cols + cols
+        sums = torch.zeros(self.v_bins * self.cols, device=self.device)
+        counts = torch.zeros_like(sums)
+        ones = torch.ones_like(rho)
+        sums.scatter_add_(0, flat, rho)
+        counts.scatter_add_(0, flat, ones)
+        touched = counts > 0
+        if not bool(touched.any()):
+            return
+        means = sums[touched] / counts[touched]
+        idx = touched.nonzero(as_tuple=False).flatten()
+        r = idx // self.cols
+        c = idx % self.cols
+        old = self.table[r, c]
+        fresh = ~torch.isfinite(old)
+        blended = torch.where(
+            fresh, means,
+            (1.0 - self.ema) * old + self.ema * means)
+        self.table[r, c] = blended
+        self.counts[r, c] += counts[touched]
+        self.updates += 1
+
+    def state_dict(self):
+        return {
+            'table': self.table.detach().cpu(),
+            'counts': self.counts.detach().cpu(),
+            'updates': self.updates,
+            'v_bins': self.v_bins,
+            'v_max': self.v_max,
+            'ema': self.ema,
+        }
+
+    def load_state_dict(self, data):
+        self.table.copy_(data['table'].to(self.device))
+        self.counts.copy_(data['counts'].to(self.device))
+        self.updates = int(data.get('updates', 0))

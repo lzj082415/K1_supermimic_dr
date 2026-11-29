@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Gaussian policy (init std 0.15) + hard cap × ρ̂(V, log G) table on LAFAN1 proprio.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/env.sh"
+
+TASK="${TASK:-Booster-K1-MultiMotion-SuperMimicAligned-v0}"
+TRAIN_PY="${REPO_ROOT}/booster_k1_train/source/booster_train/booster_train/tasks/manager_based/supermimic_aligned/train.py"
+MOTION_DIR_LAFAN="${MOTION_DIR_LAFAN:-/root/gpufree-data/k1/datasets/LAFAN1_G1_to_K1_50hz_full/npz}"
+NUM_ENVS="${NUM_ENVS:-4096}"
+SEED="${SEED:-42}"
+ITERATIONS="${ITERATIONS:-32000}"
+SAVE_INTERVAL="${SAVE_INTERVAL:-1000}"
+CAP_K="${CAP_K:-10}"
+LEARNING_RATE="${LEARNING_RATE:-2e-4}"
+COMPILE_MODE="${COMPILE_MODE:-default}"
+DEVICE="${DEVICE:-cuda:0}"
+
+if ! nvidia-smi -L 2>/dev/null | grep -q 'NVIDIA'; then
+    echo "未挂载显卡，不开始" >&2
+    exit 1
+fi
+if [ ! -d "$MOTION_DIR_LAFAN" ]; then
+    echo "LAFAN1 数据不存在: $MOTION_DIR_LAFAN" >&2
+    exit 1
+fi
+
+STAMP="${1:-$(date +%Y%m%d-%H%M%S)}"
+NAME="k1_lafan1_rho_table_gauss015_s${SEED}_i${ITERATIONS}_${STAMP}"
+OUT="${RUN_ROOT}/${NAME}"
+mkdir -p "$RUN_ROOT"
+if [ -e "$OUT" ]; then
+    echo "输出目录已存在: $OUT" >&2
+    exit 1
+fi
+
+echo "启动 rho_table ${NAME} $(date -Iseconds)"
+
+"$ISAAC_LAUNCHER" "$TRAIN_PY" \
+    --device "$DEVICE" \
+    --task "$TASK" \
+    --motion_dir "$MOTION_DIR_LAFAN" \
+    --num_envs "$NUM_ENVS" \
+    --seed "$SEED" \
+    --iterations "$ITERATIONS" \
+    --save_interval "$SAVE_INTERVAL" \
+    --actor_obs proprio \
+    --actuator_delay_steps 0 0 \
+    --compile_mode "$COMPILE_MODE" \
+    --cap_mode hard \
+    --cap_k "$CAP_K" \
+    --rho_table \
+    --init_action_std 0.15 \
+    --learning_rate "$LEARNING_RATE" \
+    --output "$OUT"
+
+echo "结束 ${NAME} $(date -Iseconds) out=$OUT"

@@ -61,6 +61,12 @@ def main():
                         help='After cap: isotropic Kalman fuse of per-rollout action grads')
     parser.add_argument('--grad_kf_r_min', type=float,
                         help='KF measurement-noise floor (default 1e-6)')
+    parser.add_argument('--rho_table', action='store_true',
+                        help='Weight actor grads by predicted repeatability ρ̂(V,logG)×cap')
+    parser.add_argument('--rho_probe_size', type=int, default=None,
+                        help='Probe subset size for ρ (default 512)')
+    parser.add_argument('--rho_probe_interval', type=int, default=None,
+                        help='Probe every N policy updates (default 1)')
     parser.add_argument('--eval', action='store_true',
                         help='Deterministic full-clip evaluation from --checkpoint; no training')
     parser.add_argument('--eval_output', type=Path)
@@ -128,11 +134,20 @@ def main():
             cfg.grad_kf = True
         if args.grad_kf_r_min is not None:
             cfg.grad_kf_r_min = float(args.grad_kf_r_min)
+        if args.rho_table:
+            cfg.rho_table = True
+        if args.rho_probe_size is not None:
+            cfg.rho_probe_size = int(args.rho_probe_size)
+        if args.rho_probe_interval is not None:
+            cfg.rho_probe_interval = int(args.rho_probe_interval)
         if args.log_std_max is not None:
             cfg.log_std_max = args.log_std_max
         if args.init_action_std is not None:
             if args.init_action_std <= 0:
                 raise ValueError('init_action_std must be positive')
+            # Gaussian policy for ρ probing / exploration; no second execution noise.
+            cfg.stochastic_policy = True
+            cfg.action_noise_std = 0.0
             cfg.log_std_init = math.log(args.init_action_std)
         if args.actuator_delay_steps is not None:
             cfg.actuator_delay_steps = tuple(args.actuator_delay_steps)
@@ -191,7 +206,7 @@ def main():
                      actuator_delay_steps=list(cfg.actuator_delay_steps),
                      actor_obs=cfg.actor_obs, cap_mode=cfg.cap_mode,
                      start_draw=cfg.start_draw, model_ranked_reset=cfg.model_ranked_reset,
-                     grad_kf=cfg.grad_kf,
+                     grad_kf=cfg.grad_kf, rho_table=cfg.rho_table,
                      resume_from=str(args.checkpoint) if args.checkpoint is not None else None)
         if args.eval:
             report = runner.evaluate(args.eval_max_steps)

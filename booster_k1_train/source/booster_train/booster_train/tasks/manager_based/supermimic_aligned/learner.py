@@ -63,6 +63,7 @@ class Learner(nn.Module):
         self.anchor = reference.root
         self.updates = 0
         self.softcap = None
+        self.rho_table = None
         if cfg.softcap_json:
             with open(cfg.softcap_json) as handle:
                 curve = json.load(handle)

@@ -12,6 +12,7 @@ from .models import Actor, Critic, Dynamics
 from .replay import Replay
 from .cap import fit_softcap, grad_norm, save_softcap
 from .start_draw import StartDrawTable, sample_start_draw
+from .rho_table import RepeatabilityTable
 from .representation import (
     actor_obs_dim, actor_observation, aux_state, full_state, goals_from_reference,
     normalize_context, represent, termination_probability,
@@ -74,6 +75,12 @@ class AlignedRunner:
                 quantiles=cfg.start_draw_quantiles, q_clip=cfg.start_draw_q_clip,
                 ema_updates=cfg.start_draw_table_ema_updates, norm_clip=cfg.start_draw_norm_clip,
                 device=self.device)
+        self.rho_table = None
+        if cfg.rho_table:
+            self.rho_table = RepeatabilityTable(
+                v_bins=cfg.rho_v_bins, v_max=cfg.rho_v_max,
+                ema=cfg.rho_table_ema, device=self.device)
+            self.learner.rho_table = self.rho_table
         if cfg.model_ranked_reset:
             sampler = env.command_manager.get_term('motion').return_sampler
             sampler.enable_model_ranked(
@@ -427,10 +434,18 @@ class AlignedRunner:
 
     def save(self, name):
         path = self.output / name
-        torch.save(dict(steps=self.steps, dynamics=self.dynamics.state_dict(), actor=self.actor.state_dict(),
-                        critic=self.critic.state_dict(), world_opt=self.learner.world_opt.state_dict(),
-                        actor_opt=self.learner.actor_opt.state_dict(), critic_opt=self.learner.critic_opt.state_dict(),
-                        updates=self.learner.updates, config=asdict(self.cfg)), path)
+        payload = dict(steps=self.steps, dynamics=self.dynamics.state_dict(), actor=self.actor.state_dict(),
+                       critic=self.critic.state_dict(), world_opt=self.learner.world_opt.state_dict(),
+                       actor_opt=self.learner.actor_opt.state_dict(), critic_opt=self.learner.critic_opt.state_dict(),
+                       updates=self.learner.updates, config=asdict(self.cfg))
+        if self.rho_table is not None:
+            rho_state = self.rho_table.state_dict()
+            payload['rho_table'] = rho_state
+            # Lightweight sidecar for inspecting the 8x5 table without loading the full ckpt.
+            # rho_state already has key `updates` (table write count); keep learner updates separate.
+            side = self.output / f'rho_table_{self.steps}.pt'
+            torch.save(dict(steps=self.steps, learner_updates=self.learner.updates, **rho_state), side)
+        torch.save(payload, path)
         print(f'[INFO] Saved {path}', flush=True)
 
     def load(self, path):
@@ -444,6 +459,8 @@ class AlignedRunner:
         self.learner.critic_opt.load_state_dict(data['critic_opt'])
         self.steps = int(data['steps'])
         self.learner.updates = int(data.get('updates', 0))
+        if self.rho_table is not None and data.get('rho_table') is not None:
+            self.rho_table.load_state_dict(data['rho_table'])
         # Keep the official update-ratio phase continuous across the resume.
         self.ratio.previous = float(self.steps)
         print(f'[INFO] Resumed {path} at step {self.steps} updates {self.learner.updates}', flush=True)
