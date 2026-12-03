@@ -10,7 +10,7 @@ from .representation import (
     actor_observation, aux_state, full_state, goals_from_reference, integrate, loss_blocks,
     reference_bodies, represent, split_rep, termination_probability,
 )
-from .cap import improve_with_cap, rollout_grads as _rollout_grads
+from .cap import improve_with_cap, improve_with_rho_cap, rollout_grads as _rollout_grads
 
 
 def _adam(params, lr, beta2, device):
@@ -81,9 +81,12 @@ class Learner(nn.Module):
         pos, quat, lin, ang = self.kinematics(full_state(aux, rep))
         return pos, quat, lin, ang
 
-    def reward(self, aux, rep, action, previous, phase):
+    def reward(self, aux, rep, action, previous, phase=None, reference=None):
         pos, quat, lin, ang = self.predicted_bodies(aux, rep)
-        ref_pos, ref_quat, ref_lin, ref_ang = reference_bodies(self.reference, phase)
+        if reference is None:
+            ref_pos, ref_quat, ref_lin, ref_ang = reference_bodies(self.reference, phase)
+        else:
+            ref_pos, ref_quat, ref_lin, ref_ang = reference
         joints = split_rep(rep)[4]
         return tracking_reward_terms(
             robot_body_pos_w=pos, robot_body_quat_w=quat, robot_body_lin_vel_w=lin, robot_body_ang_vel_w=ang,
@@ -100,11 +103,16 @@ class Learner(nn.Module):
 
     def _imagined_step(self, aux, rep, action, previous, context, phase):
         next_aux, next_rep = self.advance(aux, rep, action, context)
-        terms = self.reward(next_aux, next_rep, action, previous, phase)
-        ref_pos, ref_quat, _, _ = reference_bodies(self.reference, phase)
+        # One reference lookup shared by the reward and the termination test.
+        # `reward` used to gather the same frames again for itself.
+        ref_pos, ref_quat, ref_lin, ref_ang = reference_bodies(self.reference, phase)
+        terms = self.reward(next_aux, next_rep, action, previous,
+                            reference=(ref_pos, ref_quat, ref_lin, ref_ang))
         done = termination_probability(
             next_aux[..., :3], next_aux[..., 3:7], ref_pos[:, self.anchor], ref_quat[:, self.anchor],
             self.cfg.anchor_pos_threshold, self.cfg.anchor_ori_threshold, self.cfg.termination_softness)
+        values = torch.stack([terms[name] for name in REWARD_NAMES], -1)
+        return next_aux, next_rep, terms['total'], done, values
         values = torch.stack([terms[name] for name in REWARD_NAMES], -1)
         return next_aux, next_rep, terms['total'], done, values
 
@@ -140,10 +148,11 @@ class Learner(nn.Module):
         return actor_observation(rep, previous, self.default_q, self.cfg.actor_obs)[:, None]
 
     def improve(self, state, context, phase, previous, is_weight=None):
+        if getattr(self.cfg, 'rho_multi', False):
+            return improve_with_rho_cap(self, state, context, phase, previous)
         if self.cfg.cap_mode == 'off':
             return self._improve_uncapped(state, context, phase, previous, is_weight=is_weight)
         return improve_with_cap(self, state, context, phase, previous, is_weight=is_weight)
-
     def rollout_grads(self, state, context, phase, previous, noise='none', sigma=0.0):
         return _rollout_grads(self, state, context, phase, previous, noise=noise, sigma=sigma)
 
