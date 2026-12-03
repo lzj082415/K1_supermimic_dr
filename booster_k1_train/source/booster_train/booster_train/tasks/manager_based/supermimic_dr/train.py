@@ -39,6 +39,34 @@ def main():
     parser.add_argument('--motion_files', nargs='+')
     parser.add_argument('--actuator_delay_steps', type=int, nargs=2, metavar=('LO', 'HI'),
                         help='Physics-step actuator delay range (5 ms each). Default from cfg.')
+    parser.add_argument('--policy_batch_size', type=int,
+                        help='Start states per policy update (default 4096; rho_multi uses 512/1024)')
+    parser.add_argument('--learning_rate', type=float)
+    parser.add_argument('--horizon', type=int,
+                        help='Imagined rollout length for the policy update (default from cfg).')
+    parser.add_argument('--compile_mode', choices=['none', 'default', 'reduce-overhead', 'max-autotune'])
+    # --- cap / repeatability (rho) weighting ---
+    parser.add_argument('--cap_mode', choices=['off', 'hard', 'soft'])
+    parser.add_argument('--cap_k', type=float)
+    parser.add_argument('--rho_table', action='store_true', default=None,
+                        help='Enable the value x relative-norm repeatability table')
+    parser.add_argument('--no_rho_table', dest='rho_table', action='store_false')
+    parser.add_argument('--rho_probe_size', type=int)
+    parser.add_argument('--rho_probe_interval', type=int)
+    parser.add_argument('--rho_multi', action='store_true', default=None,
+                        help='Weight grads by measured multi-rollout repeatability (no table)')
+    parser.add_argument('--rho_multi_k', type=int, help='Noisy rollouts per start (K >= 2)')
+    parser.add_argument('--rho_multi_sigma', type=float, help='Action-noise std used for the probes')
+    parser.add_argument('--rho_multi_floor', type=float)
+    parser.add_argument('--rho_probe_weighted', action='store_true', default=None,
+                        help='Pair each start with --rho_repeats rollouts inside the '
+                             'same policy batch: the repeats supply rho and both are '
+                             'updated with the same capped weight')
+    parser.add_argument('--rho_repeats', type=int,
+                        help='Rollouts per start for --rho_probe_weighted (default 2)')
+    parser.add_argument('--stochastic_policy', action='store_true', default=None)
+    parser.add_argument('--deterministic_policy', dest='stochastic_policy', action='store_false')
+    parser.add_argument('--action_noise_std', type=float)
     parser.add_argument('--checkpoint', type=Path,
                         help='Resume dynamics/actor/critic/optimizers and step counter from this .pt')
     parser.add_argument('--extra_iterations', type=int,
@@ -77,6 +105,14 @@ def main():
         cfg.seed = args.seed
         if args.actuator_delay_steps is not None:
             cfg.actuator_delay_steps = tuple(args.actuator_delay_steps)
+        for key in ('policy_batch_size', 'learning_rate', 'compile_mode', 'cap_mode',
+                    'cap_k', 'rho_probe_size', 'rho_probe_interval', 'rho_multi',
+                    'rho_multi_k', 'rho_multi_sigma', 'rho_multi_floor',
+                    'rho_probe_weighted', 'rho_repeats', 'horizon',
+                    'stochastic_policy', 'action_noise_std', 'rho_table'):
+            value = getattr(args, key)
+            if value is not None:
+                setattr(cfg, key, value)
         checkpoint = args.checkpoint.resolve() if args.checkpoint is not None else None
         if checkpoint is not None and not checkpoint.is_file():
             raise FileNotFoundError(f'checkpoint not found: {checkpoint}')
@@ -138,6 +174,8 @@ def main():
                      resume_from=str(checkpoint) if checkpoint is not None else None,
                      resume_step=runner.steps)
         runner.learn(lambda row: write_status(iteration=row['iteration'], updates=row['updates']))
+        if hasattr(runner, 'sync_tensorboard'):
+            runner.sync_tensorboard()
         write_status(state='complete')
     except KeyboardInterrupt:
         signal.signal(signal.SIGINT, signal.SIG_IGN)

@@ -56,8 +56,11 @@ class Kinematics(nn.Module):
         p[self.root], q[self.root] = state[..., :3], unit(state[..., 3:7])
         v[self.root] = state[..., 7+n:10+n]
         w[self.root] = rotate(q[self.root], state[..., 10+n:13+n])
+        # `rotate` re-normalizes its quaternion argument.  Every quaternion here
+        # is built by `unit()`/`multiply()` of unit inputs, so that normalization
+        # is an identity; skipping it removes one full-tensor pass per link.
         for k, (parent, child, index) in enumerate(self.tree):
-            offset = rotate(q[parent], self.xyz[k])
+            offset = _rotate_unit(q[parent], self.xyz[k])
             p[child] = p[parent]+offset
             v[child] = v[parent]+torch.linalg.cross(w[parent], offset)
             joint_frame = multiply(q[parent], self.origin_quat[k].expand_as(q[parent]))
@@ -65,7 +68,14 @@ class Kinematics(nn.Module):
                 half = state[..., 7+index:8+index]/2
                 motion = torch.cat((half.cos(), half.sin()*self.axes[k]), -1)
                 q[child] = unit(multiply(joint_frame, motion))
-                w[child] = w[parent]+rotate(joint_frame, self.axes[k])*state[..., 13+n+index:14+n+index]
+                w[child] = w[parent]+_rotate_unit(joint_frame, self.axes[k])*state[..., 13+n+index:14+n+index]
             else:
                 q[child], w[child] = joint_frame, w[parent]
         return tuple(torch.stack([values[i] for i in self.body_ids], -2) for values in (p, q, v, w))
+
+
+def _rotate_unit(q, v):
+    """`rotate` without the input normalization, for provably-unit quaternions."""
+    qv, v = torch.broadcast_tensors(q[..., 1:], v)
+    uv = torch.linalg.cross(qv, v)
+    return v + 2*(q[..., :1]*uv+torch.linalg.cross(qv, uv))
