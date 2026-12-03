@@ -92,10 +92,28 @@ class AlignedCfg:
     rho_table_ema: float = 0.05
     rho_v_max: float = 10.0
     rho_v_bins: int = 8
+    # Deterministic + cap + K noisy rollouts → rho weighted update.
+    # Overrides rho_table: capped starts are dropped, survivors run K noisy
+    # rollouts each, and the actor step is weighted by the measured rho.
+    rho_multi: bool = False
+    rho_multi_k: int = 7
+    rho_multi_sigma: float | None = None
+    rho_multi_floor: float = 0.0
+    # Paired-start batch: draw ``rho_probe_size`` starts and roll out each one
+    # ``rho_repeats`` times inside the SAME policy batch, so the second rollout
+    # is part of the update instead of a throw-away probe.  The two grads of a
+    # start give its rho; the start's shared weight is capped (never zeroed) by
+    # the largest of its norms.  No rho table is used.
+    rho_probe_weighted: bool = False
+    rho_repeats: int = 2
 
     def validate(self):
         if self.history_length != 1:
             raise ValueError('The aligned actor reads one observation frame')
+        if self.horizon < 1:
+            raise ValueError('horizon must be positive')
+        if self.horizon > self.replay_steps - 2:
+            raise ValueError('Imagined horizon must fit inside the replay horizon')
         if self.actor_obs not in ('proprio', 'rep_state'):
             raise ValueError("actor_obs must be 'proprio' or 'rep_state'")
         if self.goal_frames < 1 or self.goal_stride < 1:
@@ -159,8 +177,46 @@ class AlignedCfg:
             raise ValueError('rho_table_ema must lie in (0, 1]')
         if self.rho_v_max <= 0 or self.rho_v_bins < 1:
             raise ValueError('invalid rho_v_max / rho_v_bins')
+        if self.rho_multi:
+            if self.cap_mode == 'off':
+                raise ValueError('rho_multi requires cap_mode hard or soft')
+            if self.stochastic_policy:
+                raise ValueError('rho_multi is defined for a deterministic policy')
+            if self.rho_multi_k < 2:
+                raise ValueError('rho_multi_k must be >= 2 for an unbiased rho')
+            if not 0.0 <= self.rho_multi_floor <= 1.0:
+                raise ValueError('rho_multi_floor must lie in [0, 1]')
+            sigma = self.rho_multi_sigma
+            if sigma is None:
+                sigma = self.action_noise_std
+            if sigma <= 0:
+                raise ValueError(
+                    'rho_multi needs a positive noise: set action_noise_std or rho_multi_sigma')
+        if self.rho_probe_weighted:
+            if self.cap_mode == 'off':
+                raise ValueError('rho_probe_weighted requires cap_mode hard or soft')
+            if self.rho_probe_size < 1:
+                raise ValueError('rho_probe_weighted needs rho_probe_size >= 1')
+            if int(self.rho_repeats) < 2:
+                raise ValueError('rho_probe_weighted needs rho_repeats >= 2 so a start '
+                                 'has two rollouts to estimate rho from')
+            # The paired rows *are* the policy batch: the runner draws
+            # rho_probe_size starts and repeats each rho_repeats times.
+            if self.policy_batch_size != self.rho_probe_size * int(self.rho_repeats):
+                raise ValueError(
+                    f'rho_probe_weighted needs policy_batch_size == rho_probe_size * '
+                    f'rho_repeats, got {self.policy_batch_size} != '
+                    f'{self.rho_probe_size} * {int(self.rho_repeats)}')
+            if self.stochastic_policy:
+                if self.action_noise_std != 0:
+                    raise ValueError(
+                        'A Gaussian policy must not add a second execution noise')
+            elif self.action_noise_std <= 0:
+                raise ValueError(
+                    'rho_probe_weighted with a deterministic policy requires '
+                    'action_noise_std > 0')
 
-    def smoke(self):
+    def smoke(self, policy_batch_size=4):
         self.num_envs = 4
         self.iterations = 12
         self.save_interval = 12
@@ -169,7 +225,7 @@ class AlignedCfg:
         self.model_batches = 1
         self.model_batch_size = 4
         self.policy_batches = 1
-        self.policy_batch_size = 4
+        self.policy_batch_size = policy_batch_size
         self.horizon = 4
         self.model_window = 4
         self.dynamics_hidden = (32, 32)
@@ -178,7 +234,8 @@ class AlignedCfg:
         self.critic_epochs = 1
         self.critic_minibatches = 2
         self.compile_mode = None
-        self.rho_probe_size = min(self.rho_probe_size, self.policy_batch_size)
+        self.rho_repeats = max(2, int(self.rho_repeats))
+        self.rho_probe_size = max(1, self.policy_batch_size // self.rho_repeats)
         return self
 
     @property

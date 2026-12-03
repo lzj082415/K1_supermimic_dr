@@ -30,6 +30,33 @@ def estimate_rho(g1, g2):
     return signal / (signal + noise + 1e-8)
 
 
+def estimate_rho_multi(grads):
+    """Repeatability from K >= 2 independent noisy rollouts of the same start.
+
+    ``grads``: (K, B, H*A) stacked action grads, or a list of K (B, H*A).
+
+        mu    = (1/K) sum_k g_k
+        N     = (1/(K-1)) sum_k ||g_k - mu||^2      (unbiased noise power)
+        S     = max(||mu||^2 - N/K, 0)
+        rho   = S / (S + N + 1e-8)
+
+    ``E||mu||^2 = ||mu_true||^2 + N/K``, hence the ``N/K`` correction; with
+    K = 2 this reduces to ``estimate_rho`` above.
+    """
+    if not torch.is_tensor(grads):
+        grads = torch.stack([g.detach().flatten(1) for g in grads], 0)
+    if grads.ndim != 3:
+        raise ValueError(f'expected (K, B, D) action grads, got {tuple(grads.shape)}')
+    k = grads.shape[0]
+    if k < 2:
+        raise ValueError('rho needs at least two rollouts')
+    mu = grads.mean(0)
+    resid = grads - mu.unsqueeze(0)
+    noise = resid.square().sum(-1).sum(0) / (k - 1)
+    signal = (mu.square().sum(-1) - noise / k).clamp_min(0.0)
+    return signal / (signal + noise + 1e-8)
+
+
 def value_row_ids(values, v_max=10.0, v_bins=8):
     """Map critic values to row indices in ``[0, v_bins)``."""
     width = float(v_max) / int(v_bins)

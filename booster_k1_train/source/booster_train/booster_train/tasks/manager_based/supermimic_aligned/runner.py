@@ -3,7 +3,9 @@ from collections import deque
 from dataclasses import asdict
 import json
 import math
+import os
 from pathlib import Path
+import shutil
 import time
 import torch
 from torch.utils.tensorboard import SummaryWriter
@@ -63,7 +65,14 @@ class AlignedRunner:
         self.learner = Learner(self.dynamics, self.actor, self.critic, self.reference, self.kinematics,
                                robot.data.soft_joint_pos_limits[0], cfg, self.device, self.default_q).to(self.device)
         self.replay = Replay(env.num_envs, cfg.replay_steps, cfg.replay_device)
-        self.writer = SummaryWriter(str(self.output / 'tensorboard'))
+        # TensorBoard event files are appended with tiny writes every log step.
+        # On a network filesystem (JuiceFS/NFS) each flush costs seconds, which
+        # silently dominates the step time, so write locally and let the archiver
+        # copy the run out to shared storage afterwards.
+        tb_root = os.environ.get('SUPERMIMIC_TB_DIR') or str(self.output / 'tensorboard')
+        os.makedirs(tb_root, exist_ok=True)
+        self._tb_dir = tb_root
+        self.writer = SummaryWriter(tb_root)
         self.metrics_file = open(self.output / 'metrics.jsonl', 'a', buffering=1)
         self.previous_action = torch.zeros(env.num_envs, joints, device=self.device)
         self.recent_return, self.recent_length, self.recent_normalized = (deque(maxlen=100) for _ in range(3))
@@ -364,7 +373,18 @@ class AlignedRunner:
                 world_time += time.perf_counter() - tick
                 tick = time.perf_counter()
                 for _batch in range(cfg.policy_batches):
-                    if cfg.start_draw and self.start_draw_table is not None:
+                    repeats = int(getattr(cfg, 'rho_repeats', 1) or 1)
+                    paired = getattr(cfg, 'rho_probe_weighted', False) and repeats > 1
+                    if paired:
+                        # Draw only the distinct starts; the repeats are real
+                        # rollouts that share a weight, so ``policy_batch_size``
+                        # rows still come out of the improve step.
+                        n_start = cfg.policy_batch_size // repeats
+                        seeds = self.replay.sample_seeds(n_start, self.device)
+                        seeds = _pair_starts(seeds, repeats)
+                        is_weight = None
+                        quantile = None
+                    elif cfg.start_draw and self.start_draw_table is not None:
                         seeds = sample_start_draw(
                             self.replay, self.learner, cfg.policy_batch_size, self.device,
                             self.start_draw_table, cfg.start_draw_candidates_mult)
@@ -432,6 +452,22 @@ class AlignedRunner:
         print(f"[INFO] step {self.steps}/{self.cfg.iterations} updates {row.get('updates', 0)} "
               f"norm_return {norm} reward {row['Train/mean_step_reward']:.4f}", flush=True)
 
+    def sync_tensorboard(self):
+        """Copy locally buffered event files into the shared run directory."""
+        dest = self.output / 'tensorboard'
+        if os.path.abspath(self._tb_dir) == os.path.abspath(str(dest)):
+            return
+        try:
+            self.writer.flush()
+        except Exception:
+            pass
+        dest.mkdir(parents=True, exist_ok=True)
+        for src in Path(self._tb_dir).glob('events.out.tfevents.*'):
+            try:
+                shutil.copy2(src, dest / src.name)
+            except Exception as exc:
+                print(f'[WARN] tensorboard copy failed for {src}: {exc}', flush=True)
+
     def save(self, name):
         path = self.output / name
         payload = dict(steps=self.steps, dynamics=self.dynamics.state_dict(), actor=self.actor.state_dict(),
@@ -468,6 +504,21 @@ class AlignedRunner:
     def close(self):
         self.metrics_file.close()
         self.writer.close()
+
+
+def _pair_starts(seeds, repeats):
+    """Repeat each start ``repeats`` times and interleave the rows.
+
+    Row ``s * repeats + r`` is the ``r``-th rollout of start ``s`` after the
+    inverse permutation, which is the layout ``cap.improve_with_cap`` reads
+    when it groups rows per start.  Shuffling the *starts* before the repeat
+    keeps neighbouring rows unrelated (same as an unpaired batch) while the
+    two rollouts of a start still see their own distinct action noise.
+    """
+    n_start = seeds['state'].shape[0]
+    order = torch.randperm(n_start, device=seeds['state'].device)
+    idx = order.repeat_interleave(int(repeats))
+    return {key: value.index_select(0, idx) for key, value in seeds.items()}
 
 
 def _mean_rows(rows):

@@ -3,6 +3,7 @@ import argparse
 from dataclasses import asdict
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import signal
 
@@ -67,6 +68,14 @@ def main():
                         help='Probe subset size for ρ (default 512)')
     parser.add_argument('--rho_probe_interval', type=int, default=None,
                         help='Probe every N policy updates (default 1)')
+    parser.add_argument('--policy_batch_size', type=int,
+                        help='Start states per policy update (default 4096; rho_multi uses 512)')
+    parser.add_argument('--rho_multi', action='store_true',
+                        help='Cap, drop capped starts, then weight survivors by rho from K noisy rollouts')
+    parser.add_argument('--rho_multi_k', type=int, help='Noisy rollouts per surviving start (default 7)')
+    parser.add_argument('--rho_multi_sigma', type=float,
+                        help='Action noise for the rho probes (default cfg.action_noise_std)')
+    parser.add_argument('--rho_multi_floor', type=float, help='Lower clamp on rho (default 0)')
     parser.add_argument('--eval', action='store_true',
                         help='Deterministic full-clip evaluation from --checkpoint; no training')
     parser.add_argument('--eval_output', type=Path)
@@ -107,7 +116,12 @@ def main():
         cfg = load_cfg_from_registry(args.task, 'supermimic_cfg_entry_point')
         env_cfg = load_cfg_from_registry(args.task, 'env_cfg_entry_point')
         if args.smoke:
-            cfg.smoke()
+            # Enough starts that the cap actually drops some, so the rho path is
+            # exercised rather than trivially all-kept.
+            cfg.smoke(policy_batch_size=int(os.environ.get('SMOKE_POLICY_BATCH', '64')))
+            # smoke() disables compile; keep it on when explicitly requested.
+            if args.compile_mode is not None:
+                cfg.compile_mode = None if args.compile_mode == 'off' else args.compile_mode
         for key in ('num_envs', 'iterations', 'save_interval'):
             if getattr(args, key) is not None:
                 setattr(cfg, key, getattr(args, key))
@@ -140,6 +154,16 @@ def main():
             cfg.rho_probe_size = int(args.rho_probe_size)
         if args.rho_probe_interval is not None:
             cfg.rho_probe_interval = int(args.rho_probe_interval)
+        if args.policy_batch_size is not None:
+            cfg.policy_batch_size = int(args.policy_batch_size)
+        if args.rho_multi:
+            cfg.rho_multi = True
+        if args.rho_multi_k is not None:
+            cfg.rho_multi_k = int(args.rho_multi_k)
+        if args.rho_multi_sigma is not None:
+            cfg.rho_multi_sigma = float(args.rho_multi_sigma)
+        if args.rho_multi_floor is not None:
+            cfg.rho_multi_floor = float(args.rho_multi_floor)
         if args.log_std_max is not None:
             cfg.log_std_max = args.log_std_max
         if args.init_action_std is not None:

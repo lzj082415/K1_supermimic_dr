@@ -24,7 +24,7 @@ from torch import nn
 from booster_train.tasks.manager_based.supermimic_legacy.rewards import REWARD_NAMES
 
 from .representation import aux_state, goals_from_reference, represent
-from .rho_table import estimate_rho, stack_action_grads
+from .rho_table import estimate_rho, estimate_rho_multi, stack_action_grads
 
 # --------------------------------------------------------------------------- weights
 def hard_weights(norms, k=10.0):
@@ -113,14 +113,64 @@ def _noisy_observation(learner, history):
     return history + (torch.rand_like(history) * 2 - 1) * scales
 
 
-def rollout_grads(learner, state, context, phase, previous, noise='none', sigma=0.0):
+def _probe_noise(action, generator, block):
+    """Gaussian action noise, drawn one ``[block, A]`` slice per probe seed.
+
+    With ``block`` set, the rows are split into ``rows // block`` slices and
+    slice ``j`` comes from seed ``generator.seed + j`` on a *fresh* generator.
+    That makes the noise of probe ``j`` identical whether the probes are
+    batched together or run one at a time — the RNG stream never depends on
+    how many probes share the call.
+    """
+    if generator is None:
+        return torch.randn_like(action)
+    base = generator.initial_seed()
+    rows, width = action.shape
+    size = min(int(block), rows) if block else rows
+    parts = []
+    for j in range(rows // size):
+        local = torch.Generator(device=action.device)
+        local.manual_seed(base + j)
+        parts.append(torch.randn((size, width), generator=local,
+                                 device=action.device, dtype=action.dtype))
+    return torch.cat(parts, 0) if len(parts) > 1 else parts[0]
+
+
+def _paired_noise(action, seeds, step):
+    """Per-row action noise, seed of row b taken from ``seeds[b]``.
+
+    The repeats of one start are laid out as ``s * repeats + r``, so keying the
+    generator on the row's start makes repeat 0 and repeat 1 independent draws
+    of the same start, and keeps a given (start, repeat) reproducible.
+    """
+    width = action.shape[1]
+    out = []
+    for b in range(action.shape[0]):
+        local = torch.Generator(device=action.device)
+        local.manual_seed(int(seeds[b]) * 1000003 + int(step))
+        out.append(torch.randn(width, generator=local, device=action.device,
+                               dtype=action.dtype))
+    return torch.stack(out, 0)
+
+
+def rollout_grads(learner, state, context, phase, previous, noise='none', sigma=0.0,
+                  noise_seed=None, probe_batch=None):
     """Action gradients of one imagined rollout, optionally with probe noise.
 
     ``noise='obs'`` perturbs the actor observation only; the world model still
     sees the clean state.  ``noise='act'`` perturbs the action.  Used by the
     offline calibration, not by the training update.
+
+    ``noise_seed`` makes the draw reproducible; with ``probe_batch`` the rows
+    are drawn as independent ``[probe_batch, A]`` blocks so a batched probe
+    reproduces the per-probe loop exactly.
     """
     cfg = learner.cfg
+    generator, noise_blocks = None, None
+    if noise_seed is not None and noise == 'act':
+        generator = torch.Generator(device=state.device)
+        generator.manual_seed(int(noise_seed))
+        noise_blocks = int(probe_batch) if probe_batch else None
     aux, rep = aux_state(state), represent(state)
     actions = []
     survival = state.new_ones(state.shape[0])
@@ -129,17 +179,24 @@ def rollout_grads(learner, state, context, phase, previous, noise='none', sigma=
         world_goal, actor_goal = goals_from_reference(
             learner.reference, phase, aux[..., :3], aux[..., 3:7],
             cfg.goal_frames, cfg.goal_stride)
-        history = learner._actor_history(rep, previous)
+        # Expose this rollout's own context rows so DR runners can apply the
+        # per-env encoder bias at the correct batch size (rho probes roll out a
+        # subset, so the runner's full-batch _obs_context would not broadcast).
+        learner._rollout_context = context
+        try:
+            history = learner._actor_history(rep, previous)
+        finally:
+            learner._rollout_context = None
         if noise == 'obs':
             history = _noisy_observation(learner, history)
         if cfg.stochastic_policy:
             action, _ = learner.actor.sample(history, actor_goal)
             if noise == 'act':
-                action = action + sigma * torch.randn_like(action)
+                action = action + sigma * _probe_noise(action, generator, noise_blocks)
         else:
             action = learner.actor(history, actor_goal)
             if noise == 'act':
-                action = action + sigma * torch.randn_like(action)
+                action = action + sigma * _probe_noise(action, generator, noise_blocks)
         actions.append(action)
         next_aux, next_rep, reward, done, _ = learner.imagined_step(
             aux, rep, action, previous, context, phase)
@@ -179,6 +236,40 @@ def kalman_fuse_weights(z, r_min=1e-6):
 
 
 # --------------------------------------------------------------------------- capped update
+def _probe_rho_two_pass(learner, seed_state, seed_context, seed_phase, seed_previous,
+                        probe_idx, probe_n, main_grads):
+    """ρ from two independent rollouts of the probed starts.
+
+    Gaussian policy: the main rollout already holds one draw, so only a second
+    (noise-free, mean-action) pass is needed. Deterministic policy: the main
+    rollout is noise-free and cannot serve as a sample, so both passes draw
+    their own action noise; they are fused into one ``[2N]`` batch so only one
+    set of kernels is launched.
+    """
+    cfg = learner.cfg
+    if cfg.stochastic_policy:
+        g1_stack = stack_action_grads([g.detach() for g in main_grads])[probe_idx]
+        g2 = rollout_grads(
+            learner, seed_state[probe_idx], seed_context[probe_idx],
+            seed_phase[probe_idx], seed_previous[probe_idx],
+            noise='none', sigma=0.0)
+        return estimate_rho(g1_stack, stack_action_grads([g.detach() for g in g2]))
+
+    sigma = float(cfg.action_noise_std)
+    doubled = torch.cat([probe_idx, probe_idx], 0)
+    # noise_seed + probe_batch make _probe_noise draw block j from seed base+j,
+    # so each half reproduces the standalone draw exactly instead of depending
+    # on the fused batch width.
+    probe_seed = int(torch.randint(0, 2 ** 62, (1,)).item())
+    g_both = rollout_grads(
+        learner, seed_state[doubled], seed_context[doubled],
+        seed_phase[doubled], seed_previous[doubled],
+        noise='act', sigma=sigma,
+        noise_seed=probe_seed, probe_batch=probe_n)
+    g_both = stack_action_grads([g.detach() for g in g_both])
+    return estimate_rho(g_both[:probe_n], g_both[probe_n:])
+
+
 def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
     cfg = learner.cfg
     learner.actor.train()
@@ -211,6 +302,18 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
     seed_phase = phase
     seed_previous = previous
 
+    # Paired starts: every row gets probe noise drawn from a seed keyed on the
+    # row's *start* and on the rollout index, so the repeats of one start see
+    # independent draws while a given (start, repeat) is reproducible.
+    repeats = int(getattr(cfg, 'rho_repeats', 1) or 1)
+    paired = getattr(cfg, 'rho_probe_weighted', False) and repeats > 1
+    if paired and not cfg.stochastic_policy:
+        paired_sigma = float(cfg.action_noise_std)
+        paired_base = max(1, int(getattr(learner, 'updates', 0))) * 1009 + repeats
+        start_id = torch.arange(state.shape[0], device=state.device) // repeats
+        repeat_id = torch.arange(state.shape[0], device=state.device) % repeats
+        paired_seed = paired_base + start_id * repeats + repeat_id
+
     for t in range(cfg.horizon):
         world_goal, actor_goal = goals_from_reference(
             learner.reference, phase, aux[..., :3], aux[..., 3:7],
@@ -218,11 +321,17 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
         history = learner._actor_history(rep, previous)
         if cfg.stochastic_policy:
             mean, log_std = learner.actor.distribution(history, actor_goal)
+            if log_std is None:
+                raise RuntimeError(
+                    'stochastic_policy=True but actor is deterministic; '
+                    'Actor must be built with cfg.stochastic_policy')
             noise = torch.randn_like(mean)
             action = mean + log_std.exp() * noise
             entropy = (0.5 * math.log(2 * math.pi * math.e) + log_std).sum(-1)
         else:
             action = learner.actor(history, actor_goal)
+            if paired:
+                action = action + paired_sigma * _paired_noise(action, paired_seed, t)
             entropy = ret.new_zeros(ret.shape)
             noise = None
         actions.append(action)
@@ -260,7 +369,57 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
     rho_metrics = {}
     probe_pack = None
     rho_table = getattr(learner, 'rho_table', None)
-    if getattr(cfg, 'rho_table', False) and rho_table is not None:
+    repeats = int(getattr(cfg, 'rho_repeats', 1) or 1)
+    if getattr(cfg, 'rho_probe_weighted', False) and repeats > 1:
+        # E: the batch already holds ``repeats`` rollouts per start, so the
+        # second rollout is part of the update instead of a throw-away probe.
+        # Row ``r`` of start ``s`` sits at ``s * repeats + r``.
+        batch = int(raw_norms.shape[0])
+        n_start = batch // repeats
+        grouped = weighted_norms.view(n_start, repeats)
+        # Threshold from ALL rows, so the cap call is comparable with the
+        # unpaired B/D runs that take the median over their whole batch.
+        _, median = cap_weights(weighted_norms, cfg, getattr(learner, 'softcap', None))
+        # A start is graded by the worse of its two rollouts, so one blown-up
+        # repeat cannot hide behind a healthy one -- but it is SHRUNK, not
+        # dropped: the high-gradient start is usually the one that still carries
+        # the corrective direction, and removing it loses that signal.
+        start_norm = grouped.max(1).values
+        if cfg.cap_mode == 'hard':
+            weights_g = (float(cfg.cap_k) * median
+                         / start_norm.clamp_min(1e-12)).clamp(max=1.0)
+        else:
+            if getattr(learner, 'softcap', None) is None:
+                raise ValueError('soft cap needs a calibration curve')
+            curve = learner.softcap
+            x0, alpha = (float(curve['x0']), float(curve['alpha'])) \
+                if isinstance(curve, dict) else (float(curve[0]), float(curve[1]))
+            weights_g = 1.0 / (1.0 + (start_norm / median.clamp_min(1e-12)
+                                      / max(x0, 1e-6)).pow(alpha))
+        target = getattr(cfg, 'cap_target_mean', None)
+        if target is not None and target > 0:
+            weights_g = (weights_g * (float(target)
+                                      / weights_g.mean().clamp_min(1e-12))).clamp(max=1.0)
+        weights = weights_g[:, None].expand(n_start, repeats).reshape(batch)
+        capped = weights_g < 0.999
+        # rho from the start's own repeats (deterministic actor: probe noise is
+        # keyed on the start, so the two draws are independent).  ``grads`` is a
+        # list of H per-step tensors of shape (B, A); stack to (B, H*A) first.
+        flat = stack_action_grads([g.detach() for g in grads]).view(n_start, repeats, -1)
+        rho_start = estimate_rho(flat[:, 0], flat[:, 1])
+        if float(getattr(cfg, 'rho_multi_floor', 0.0)) > 0:
+            rho_start = rho_start.clamp_min(float(cfg.rho_multi_floor))
+        # Same start -> same weight, applied to each of its rollouts.
+        scale = weights * is_weight * rho_start[:, None].expand(n_start, repeats).reshape(batch)
+        rho_metrics = {
+            'Policy/rho_probe_weight_mean': rho_start.mean().detach(),
+            'Policy/rho_probe_weight_min': rho_start.min().detach(),
+            'Policy/rho_probe_weight_max': rho_start.max().detach(),
+            'Policy/rho_start_capped': capped.float().mean().detach(),
+            'Policy/rho_start_cap_weight_mean': weights_g[capped].mean().detach()
+            if capped.any() else weights_g.new_zeros(()),
+        }
+    elif getattr(cfg, 'rho_table', False) and rho_table is not None:
         # Predict with the *old* table, then optionally probe for an EMA update later.
         rho_hat = rho_table.lookup(start_values, raw_norms, median)
         scale = scale * rho_hat
@@ -274,29 +433,8 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
             batch = int(raw_norms.shape[0])
             probe_n = min(int(cfg.rho_probe_size), batch)
             probe_idx = torch.randperm(batch, device=raw_norms.device)[:probe_n]
-            # Two independent noisy imaginations under the same policy → ρ.
-            if cfg.stochastic_policy:
-                # Main rollout already sampled once; second pass redraws Gaussian noise.
-                g1 = [g.detach() for g in grads]
-                g1_stack = stack_action_grads(g1)[probe_idx]
-                g2 = rollout_grads(
-                    learner, seed_state[probe_idx], seed_context[probe_idx],
-                    seed_phase[probe_idx], seed_previous[probe_idx],
-                    noise='none', sigma=0.0)
-            else:
-                # Deterministic actor: probe with independent action noise draws.
-                sigma = float(cfg.action_noise_std)
-                g1 = rollout_grads(
-                    learner, seed_state[probe_idx], seed_context[probe_idx],
-                    seed_phase[probe_idx], seed_previous[probe_idx],
-                    noise='act', sigma=sigma)
-                g1_stack = stack_action_grads([g.detach() for g in g1])
-                g2 = rollout_grads(
-                    learner, seed_state[probe_idx], seed_context[probe_idx],
-                    seed_phase[probe_idx], seed_previous[probe_idx],
-                    noise='act', sigma=sigma)
-            rho = estimate_rho(
-                g1_stack, stack_action_grads([g.detach() for g in g2]))
+            rho = _probe_rho_two_pass(learner, seed_state, seed_context, seed_phase,
+                                      seed_previous, probe_idx, probe_n, grads)
             probe_pack = {
                 'values': start_values[probe_idx].detach(),
                 'norms': raw_norms[probe_idx].detach(),
@@ -373,11 +511,13 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
         rho_metrics['Policy/rho_table_filled'] = torch.isfinite(rho_table.table).float().mean().detach()
 
     learner.updates += 1
+    imagined_return = ret.detach().mean()
+    survival_mean = survival.detach().mean()
     result = {
-        'Policy/imagined_return': ret.detach().mean(),
+        'Policy/imagined_return': imagined_return,
         'Policy/actor_grad_norm': actor_grad.detach(),
         'Policy/entropy': entropy_return.detach().mean(),
-        'Policy/survival_at_horizon': survival.detach().mean(),
+        'Policy/survival_at_horizon': survival_mean,
         'Loss/value_function': value_loss,
         'Policy/cap_mode': 1.0 if cfg.cap_mode == 'hard' else 2.0,
         'Policy/grad_median': median.detach(),
@@ -396,6 +536,212 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
                    for name, value in zip(REWARD_NAMES, term_total)})
     result['_raw_norms'] = raw_norms.detach()
     return result
+
+
+# --------------------------------------------------------------------------- rho-weighted update
+def noisy_rollout_grads(learner, state, context, phase, previous, k, sigma):
+    """K independent noisy rollouts in ONE ``[B*k]`` batched backward.
+
+    Equivalence to the sequential loop is enforced two ways:
+
+    * ``sigma=0`` gives bit-for-bit the same grads as k separate passes, which
+      pins down that the batched world-model/actor math is identical.
+    * each probe gets its own noise seed (``base + j``) and draws a ``[B, A]``
+      block, so probe j sees exactly the noise a standalone run of probe j
+      would see — the RNG stream never depends on how the probes are bundled.
+
+    ``imagined_step``/``model_step`` are ``torch.compile(..., dynamic=False)``,
+    so this probe shape compiles once and is reused; together with the main
+    rollout that is two graphs per update instead of k+1.
+
+    Returns ``(k, B, H*A)`` stacked action grads.
+    """
+    rows, k = state.shape[0], int(k)
+    # ``repeat`` so probe j of start r sits at row j*rows + r, matching the
+    # [k*rows, D] -> [k, rows, D] view.  Each j*rows block is one probe.
+    idx = torch.arange(rows, device=state.device).repeat(k)
+    base = max(1, int(getattr(learner, 'updates', 0))) * 1009 + k
+    grads = rollout_grads(
+        learner,
+        state.index_select(0, idx), context.index_select(0, idx),
+        phase.index_select(0, idx), previous.index_select(0, idx),
+        noise='act', sigma=float(sigma),
+        noise_seed=base, probe_batch=rows)
+    return stack_action_grads([g.detach() for g in grads]).view(k, rows, -1)
+
+
+def improve_with_rho_cap(learner, state, context, phase, previous):
+    """Cap, drop the capped starts, measure rho on survivors, weight by rho.
+
+    Deterministic actor only (``cfg.rho_multi``):
+
+    1. one noise-free main rollout -> per-start grads ``g`` and norms ``G``;
+    2. cap weights ``w = min(1, k*med(G)/G)``; starts with ``w < 1`` are dropped;
+    3. each surviving start runs ``K = rho_multi_k`` independent noisy rollouts;
+    4. ``rho`` from those K grads via ``estimate_rho_multi``;
+    5. actor step on the main rollouts of the survivors, weighted by ``rho``.
+
+    The main rollout is never one of the K samples: it is noise-free, so mixing
+    it in would bias both ``mu`` and ``N``.  Dropped starts leave the batch
+    entirely and are not merely zero weighted.
+
+    Critic (GAE returns regression) and world-model fitting are untouched, so
+    this path differs from ``improve_with_cap`` only in how surviving starts
+    are weighted.
+    """
+    cfg = learner.cfg
+    k_rho = int(cfg.rho_multi_k)
+    sigma = float(cfg.rho_multi_sigma if cfg.rho_multi_sigma is not None
+                  else cfg.action_noise_std)
+    seed_phase, seed_previous = phase, previous
+
+    learner.actor.train()
+    learner.dynamics.train()
+    for parameter in learner.dynamics.parameters():
+        parameter.requires_grad_(False)
+
+    aux, rep = aux_state(state), represent(state)
+    ret = state.new_zeros(state.shape[0])
+    survival = torch.ones_like(ret)
+    term_total = state.new_zeros(len(REWARD_NAMES))
+    rollout, actions, histories, goals = [], [], [], []
+
+    for t in range(cfg.horizon):
+        world_goal, actor_goal = goals_from_reference(
+            learner.reference, phase, aux[..., :3], aux[..., 3:7],
+            cfg.goal_frames, cfg.goal_stride)
+        history = learner._actor_history(rep, previous)
+        action = learner.actor(history, actor_goal)
+        actions.append(action)
+        histories.append(history.detach())
+        goals.append(actor_goal.detach())
+        next_aux, next_rep, reward, done, term_values = learner.imagined_step(
+            aux, rep, action, previous, context, phase)
+        term_total = term_total + term_values.detach().mean(0)
+        ret = ret + cfg.gamma ** t * survival * reward
+        rollout.append((learner._critic_features(rep, world_goal, context), reward, done))
+        survival = survival * (1 - done)
+        phase = torch.minimum(phase + 1, learner.reference.last_frame_of(phase))
+        aux, rep, previous = next_aux, next_rep, action
+
+    world_goal, _ = goals_from_reference(
+        learner.reference, phase, aux[..., :3], aux[..., 3:7],
+        cfg.goal_frames, cfg.goal_stride)
+    learner.critic.requires_grad_(False)
+    bootstrap = learner.critic(
+        learner._critic_features(rep, world_goal, context)).clamp(max=learner.value_max)
+    ret = ret + cfg.gamma ** cfg.horizon * survival * bootstrap
+
+    objective = cfg.entropy_alpha * ret.new_zeros(ret.shape) + ret
+    main_grads = [g.detach() for g in torch.autograd.grad(objective.sum(), actions)]
+    raw_norms = grad_norm(main_grads)
+
+    # Release the main-rollout graph NOW.  32 steps of activations at B=512 are
+    # live until every reference dies; holding them while the B*K probe graph
+    # is built is what pushed the 44 GB card into OOM.
+    features_t = torch.stack([col[0] for col in rollout], 0).detach()
+    rewards_t = torch.stack([col[1] for col in rollout], 0)
+    dones_t = torch.stack([col[2] for col in rollout], 0)
+    bootstrap_d = bootstrap.detach()
+    imagined_return = ret.detach().mean()
+    survival_mean = survival.detach().mean()
+    del rollout, aux, rep, actions, ret, objective, survival, bootstrap
+    weights, median = cap_weights(raw_norms, cfg, getattr(learner, 'softcap', None))
+
+    # Shape-stable batch: capped starts stay in the forward pass with zero
+    # weight instead of being removed.  Removing them changes the batch size
+    # every step, which defeats torch.compile (and CUDA graphs) entirely.
+    keep_mask = (weights >= (1.0 - 1e-6)).to(raw_norms.dtype)
+    kept = int(keep_mask.sum())
+    n_total = int(keep_mask.numel())
+    # float divisor, so the mean is over survivors exactly (no 512-vs-500 shrink).
+    keep_scale = keep_mask.sum().clamp_min(1.0)
+    metrics = {
+        'Policy/rho_capped_frac': raw_norms.new_tensor(1.0 - kept / max(n_total, 1)),
+        'Policy/rho_kept': raw_norms.new_tensor(float(kept)),
+        'Policy/grad_median': raw_norms.new_tensor(float(median)),
+        'Policy/grad_mean': raw_norms.mean(),
+        'Policy/grad_p99': torch.quantile(raw_norms, 0.99),
+    }
+
+    if kept > 0:
+        # Full-batch probes; masked starts get rho = 0 and drop out of the grads.
+        stacked = noisy_rollout_grads(
+            learner, state, context, seed_phase, seed_previous, k_rho, sigma)
+        rho = estimate_rho_multi(stacked) * keep_mask
+        if cfg.rho_multi_floor > 0:
+            rho = torch.where(keep_mask.bool(), rho.clamp_min(cfg.rho_multi_floor), rho)
+        survivors = rho[keep_mask.bool()]
+        metrics['Policy/rho_mean'] = survivors.mean()
+        metrics['Policy/rho_std'] = survivors.std(unbiased=False)
+        metrics['Policy/rho_min'] = survivors.min()
+        metrics['Policy/rho_effective_batch'] = rho.sum() / kept
+
+        # Actor gradient: the forward stays full-batch (fixed shape for compile),
+        # but only survivors enter the mean, so the effective batch is exactly
+        # the number of starts the cap kept this step.
+        learner.actor_opt.zero_grad(set_to_none=True)
+        for t in range(cfg.horizon):
+            action = learner.actor(histories[t], goals[t])
+            per = -(rho.unsqueeze(-1) * main_grads[t] * action).sum(-1)
+            # keep_mask zeroes capped rows; dividing by kept (not n_total)
+            # makes the step identical to "dropping them from the batch".
+            per = (per * keep_mask).sum() / keep_scale
+            per.backward()
+        params = [p for p in learner.actor.parameters() if p.requires_grad]
+        actor_grad = nn.utils.clip_grad_norm_(params, cfg.grad_norm)
+        if cfg.actor_grad_value > 0:
+            nn.utils.clip_grad_value_(params, cfg.actor_grad_value)
+        learner.actor_opt.step()
+    else:
+        # Every start was capped: no repeatability to measure, skip the step.
+        actor_grad = raw_norms.new_zeros(())
+        metrics['Policy/rho_mean'] = raw_norms.new_tensor(0.0)
+        metrics['Policy/rho_std'] = raw_norms.new_tensor(0.0)
+        metrics['Policy/rho_min'] = raw_norms.new_tensor(0.0)
+        metrics['Policy/rho_effective_batch'] = raw_norms.new_tensor(0.0)
+
+    # ---- critic: GAE(lambda) return regression, identical to improve_with_cap
+    features, rewards, dones = features_t, rewards_t, dones_t
+    with torch.no_grad():
+        values = learner.critic(features.flatten(0, 1)).reshape(cfg.horizon, -1)
+        values = values.clamp(max=learner.value_max)
+        returns = torch.empty_like(values)
+        advantage, nxt = 0, bootstrap_d
+        for t in reversed(range(cfg.horizon)):
+            alive = 1 - dones[t]
+            delta = rewards[t] + alive * cfg.gamma * nxt - values[t]
+            advantage = delta + alive * cfg.gamma * cfg.gae_lambda * advantage
+            returns[t] = (advantage + values[t]).clamp(max=learner.value_max)
+            nxt = values[t]
+    flat_features, flat_returns = features.flatten(0, 1).detach(), returns.flatten()
+    usable = (flat_returns.shape[0] // cfg.critic_minibatches) * cfg.critic_minibatches
+    order = torch.randperm(usable, device=flat_returns.device)
+    learner.critic.requires_grad_(True)
+    value_loss = flat_returns.new_zeros(())
+    splits = order.view(cfg.critic_minibatches, -1)
+    for _ in range(cfg.critic_epochs):
+        for index in splits:
+            err = (learner.critic(flat_features[index]) - flat_returns[index]).square()
+            loss = err.mean()
+            _clip_critic(learner, loss)
+            value_loss = value_loss + loss.detach()
+    value_loss = value_loss / (cfg.critic_epochs * cfg.critic_minibatches)
+    for parameter in learner.dynamics.parameters():
+        parameter.requires_grad_(True)
+
+    learner.updates += 1
+    metrics.update({
+        'Policy/imagined_return': imagined_return,
+        'Policy/actor_grad_norm': actor_grad,
+        'Policy/survival_at_horizon': survival_mean,
+        'Loss/value_function': value_loss,
+        'Policy/actor_grad_p99': torch.quantile(raw_norms, 0.99),
+    })
+    metrics.update({f'Imagined_Reward/{name}': value / cfg.horizon
+                    for name, value in zip(REWARD_NAMES, term_total)})
+    metrics['_raw_norms'] = raw_norms.detach()
+    return metrics
 
 
 def _clip_critic(learner, loss):
