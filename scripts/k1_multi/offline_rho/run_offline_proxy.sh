@@ -16,6 +16,7 @@ ACTOR_OBS="${ACTOR_OBS:-proprio}"
 STOCHASTIC="${STOCHASTIC:-0}"
 SIGMA="${SIGMA:-0.1}"
 STATES="${STATES:-512}"
+REPLAY_STEPS="${REPLAY_STEPS:-}"
 NUM_ENVS="${NUM_ENVS:-4096}"
 SEED="${SEED:-42}"
 OUT="${OUT:-${RUN_ROOT}/offline_proxy_${ACTOR_OBS}_stoch${STOCHASTIC}_s${SEED}_${STAMP}}"
@@ -40,15 +41,18 @@ fi
 
 echo "offline proxy: ckpt=${CKPT}"
 echo "motion=${MOTION_TRAIN} actor_obs=${ACTOR_OBS} stochastic=${STOCHASTIC}"
-echo "states=${STATES} sigma=${SIGMA} out=${OUT}"
+echo "states=${STATES} sigma=${SIGMA} replay=${REPLAY_STEPS:-cfg} out=${OUT}"
 
 EXTRA=()
 if [ "$STOCHASTIC" = "1" ]; then
     EXTRA+=(--stochastic)
 fi
+if [ -n "$REPLAY_STEPS" ]; then
+    EXTRA+=(--replay_steps "$REPLAY_STEPS")
+fi
 
+# No --headless on this Isaac Lab AppLauncher; kit runs headless by default here.
 "$ISAAC_LAUNCHER" "$PROXY_PY" \
-    --headless \
     --device "${DEVICE:-cuda:0}" \
     --task "$TASK" \
     --checkpoint "$CKPT" \

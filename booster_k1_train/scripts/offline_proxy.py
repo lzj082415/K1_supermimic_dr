@@ -22,6 +22,8 @@ import torch
 
 from isaaclab.app import AppLauncher
 
+from offline_proxy_math import proxy_components, r2_simple
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--checkpoint', type=Path, required=True)
 parser.add_argument('--motion_dir', type=Path, required=True)
@@ -36,6 +38,8 @@ parser.add_argument('--sigma', type=float, default=0.1,
                     help='action noise std for deterministic probes')
 parser.add_argument('--num_envs', type=int, default=4096)
 parser.add_argument('--states', type=int, default=512)
+parser.add_argument('--replay_steps', type=int, default=None,
+                    help='replay slots to fill before sampling; default keeps the cfg value')
 parser.add_argument('--seed', type=int, default=42)
 parser.add_argument('--compile_mode', choices=('off', 'default', 'reduce-overhead'), default='default')
 AppLauncher.add_app_launcher_args(parser)
@@ -71,6 +75,8 @@ try:
     cfg.stochastic_policy = bool(args.stochastic)
     cfg.action_noise_std = 0.0 if args.stochastic else float(args.sigma)
     cfg.compile_mode = None if args.compile_mode == 'off' else args.compile_mode
+    if args.replay_steps is not None:
+        cfg.replay_steps = int(args.replay_steps)
     cfg.validate()
 
     env_cfg.scene.num_envs = cfg.num_envs
@@ -125,20 +131,8 @@ try:
 
     # ---- cheap within-rollout proxy ----
     steps = torch.stack([g.detach().flatten(1) for g in main], 0)  # H,B,A
-    magnitudes = steps.norm(dim=-1)                              # H,B
-    mean_mag = magnitudes.mean(0).clamp_min(1e-12)
-    mean_grad = steps.mean(0)
-    coh = (mean_grad.norm(dim=-1) / mean_mag).clamp(0.0, 1.0)
-
-    if steps.shape[0] > 1:
-        jump = (steps[1:] - steps[:-1]).norm(dim=-1) / magnitudes[:-1].clamp_min(1e-12)
-        smooth = (1.0 - jump.mean(0)).clamp(0.0, 1.0)
-    else:
-        smooth = torch.ones_like(coh)
-
-    cv = magnitudes.std(0, unbiased=False) / mean_mag
-    stable = 1.0 / (1.0 + cv)
-    proxy = (coh * smooth * stable).clamp(0.0, 1.0)
+    parts = proxy_components(steps)
+    coh, smooth, stable, proxy = parts['coh'], parts['smooth'], parts['stable'], parts['proxy']
 
     G_main = grad_norm([g.detach() for g in main])
     G_true = grad_norm([g.detach() for g in g1])
@@ -158,15 +152,7 @@ try:
     clip_idx = runner.reference.frame_clip[phase.long()]
 
     # descriptive R2 of rho ~ proxy / log G
-    def r2(x, y):
-        x = x.double(); y = y.double()
-        xm, ym = x - x.mean(), y - y.mean()
-        denom = xm.square().sum().clamp_min(1e-12)
-        slope = (xm * ym).sum() / denom
-        resid = ym - slope * xm
-        ss = ym.square().sum().clamp_min(1e-12)
-        return float(1.0 - resid.square().sum() / ss)
-
+    r2 = r2_simple
     r2_proxy = r2(proxy, rho)
     r2_logg = r2(torch.log(G_main.clamp_min(1e-12)), rho)
     r2_coh = r2(coh, rho)

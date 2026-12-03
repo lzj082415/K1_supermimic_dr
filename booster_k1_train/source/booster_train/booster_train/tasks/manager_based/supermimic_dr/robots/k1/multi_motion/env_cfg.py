@@ -13,10 +13,10 @@ class DrEventsCfg:
         func=randomize_lafan_dr,
         mode='reset',
         params={
-            'friction_range': (0.3, 0.8),
+            'friction_range': (0.5, 0.8),
             'mass_scale_range': (0.9, 1.1),
             'com_scale': 0.1,
-            'motor_scale_range': (0.8, 1.2),
+            'motor_scale_range': (0.9, 1.1),
         },
     )
     push_trunk = EventTerm(
@@ -30,10 +30,10 @@ class DrEventsCfg:
 class SuperMimicDrEnvCfg(SuperMimicMultiMotionEnvCfg):
     def __post_init__(self):
         super().__post_init__()
-        # Default delay 4–8 physics steps (5 ms) ≈ 20–40 ms; train.py may override.
+        # Default delay 2–6 physics steps (5 ms) = 10–30 ms; train.py may override.
         for actuator in self.scene.robot.actuators.values():
             if hasattr(actuator, 'min_delay'):
-                actuator.min_delay = 4
-                actuator.max_delay = 8
+                actuator.min_delay = 2
+                actuator.max_delay = 6
         self.actions.joint_pos.noise_std = 0.
         self.events = DrEventsCfg()

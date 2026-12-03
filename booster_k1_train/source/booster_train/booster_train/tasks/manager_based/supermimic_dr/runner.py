@@ -32,16 +32,21 @@ class DrRunner(AlignedRunner):
         learner = self.learner
 
         def learner_history(rep, previous):
-            context = getattr(learner, '_obs_context', None)
+            # rho probes set _rollout_context to their own subset rows so the
+            # encoder bias matches the probe batch; the policy update itself
+            # uses the full-batch _obs_context.
+            context = getattr(learner, '_rollout_context', None)
+            if context is None:
+                context = getattr(learner, '_obs_context', None)
             return runner._frame(rep, previous, context)[:, None]
 
         learner._actor_history = learner_history
         original_improve = learner.improve
 
-        def improve(state, context, phase, previous):
+        def improve(state, context, phase, previous, is_weight=None):
             learner._obs_context = context
             try:
-                return original_improve(state, context, phase, previous)
+                return original_improve(state, context, phase, previous, is_weight=is_weight)
             finally:
                 learner._obs_context = None
 

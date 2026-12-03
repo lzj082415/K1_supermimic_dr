@@ -15,12 +15,14 @@ def r2_simple(x, y):
     y = np.asarray(y, dtype=np.float64)
     xm, ym = x - x.mean(), y - y.mean()
     denom = (xm * xm).sum()
+    ss = (ym * ym).sum()
+    if ss <= 1e-12:
+        return float('nan')  # constant rho: nothing to explain
     if denom <= 1e-12:
-        return float('nan')
+        return 0.0  # constant predictor: predicts only the mean
     slope = (xm * ym).sum() / denom
     resid = ym - slope * xm
-    ss = (ym * ym).sum()
-    return float(1.0 - (resid * resid).sum() / ss) if ss > 1e-12 else float('nan')
+    return float(1.0 - (resid * resid).sum() / ss)
 
 
 def r2_ols(features, y):
@@ -39,8 +41,14 @@ def spearman(x, y):
         r = np.empty(len(v), dtype=np.float64)
         r[order] = np.arange(len(v), dtype=np.float64)
         return r
-    xr, yr = ranks(np.asarray(x)), ranks(np.asarray(y))
-    return float(np.corrcoef(xr, yr)[0, 1])
+    y = np.asarray(y, dtype=np.float64)
+    xr, yr = ranks(x), ranks(y)
+    # float noise on an otherwise constant rho still has standable ranks;
+    # guard on the raw spread and on the actual rank correlation
+    if np.ptp(np.asarray(x, dtype=np.float64)) <= 0 or np.ptp(y) <= 1e-5 * max(1.0, abs(y.mean())):
+        return float('nan')
+    with np.errstate(invalid='ignore', divide='ignore'):
+        return float(np.corrcoef(xr, yr)[0, 1])
 
 
 def main():
@@ -78,11 +86,14 @@ def main():
         'spearman_proxy': spearman(proxy, rho),
         'spearman_logG': spearman(logg, rho),
     }
+    # "all 0.99" gives a huge but meaningless R^2; require real spread in rho.
+    report['rho_has_spread'] = bool(np.ptp(rho) > 1e-2)
     report['proxy_passes_r2_0.5'] = bool(report['r2_rho_proxy'] >= 0.5)
     report['proxy_adds_over_logG'] = bool(
         report['r2_rho_logG_proxy'] - report['r2_rho_logG'] >= 0.05)
     report['passes_strict'] = bool(
-        report['proxy_passes_r2_0.5'] and report['proxy_adds_over_logG'])
+        report['rho_has_spread'] and report['proxy_passes_r2_0.5']
+        and report['proxy_adds_over_logG'])
 
     # Deciles of proxy vs mean rho; monotonicity is a good sign.
     order = np.argsort(proxy)

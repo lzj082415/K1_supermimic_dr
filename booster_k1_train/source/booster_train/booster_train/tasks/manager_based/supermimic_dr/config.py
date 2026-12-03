@@ -9,19 +9,18 @@ class DrCfg(AlignedCfg):
     actor_obs: str = 'proprio'
     stochastic_policy: bool = False
     action_noise_std: float = 0.1
-    # Physics-step delay @ 5 ms: (4, 8) ≈ 20–40 ms, shared across actuators + in context.
-    actuator_delay_steps: tuple = (4, 8)
+    # Physics-step delay @ 5 ms: (2, 6) = 10–30 ms, shared across actuators + in context.
+    actuator_delay_steps: tuple = (2, 6)
     # IMU / joint encoder noise on the deployable proprio frame.
     observation_noise: bool = True
     # push_trunk interval event.
     push_interval_s: tuple = (2.0, 4.0)
     push_speed_range: tuple = (0.2, 0.3)
     # Reset DR ranges (also wired into the event params).
-    # Terrazzo / polished concrete site: was (0.3, 1.2); 1.2 is unrealistic there.
-    friction_range: tuple = (0.3, 0.8)
+    friction_range: tuple = (0.5, 0.8)
     mass_scale_range: tuple = (0.9, 1.1)
     com_scale: float = 0.1
-    motor_scale_range: tuple = (0.8, 1.2)
+    motor_scale_range: tuple = (0.9, 1.1)
 
     def validate(self):
         super().validate()

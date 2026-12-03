@@ -36,8 +36,8 @@ echo "offline rho: ckpt=${CKPT}"
 echo "motion=${MOTION_TRAIN} states=${STATES} noise=${NOISE} sigma=${SIGMA}"
 echo "out=${OUT}"
 
+# No --headless on this Isaac Lab AppLauncher; kit runs headless by default here.
 "$ISAAC_LAUNCHER" "$OFFLINE_PY" \
-    --headless \
     --device "${DEVICE:-cuda:0}" \
     --task "$TASK" \
     --checkpoint "$CKPT" \

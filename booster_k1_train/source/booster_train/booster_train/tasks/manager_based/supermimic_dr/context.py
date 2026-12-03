@@ -38,10 +38,10 @@ def normalize_context(context: torch.Tensor) -> torch.Tensor:
     # mass scale ~[0.9, 1.1]
     offset[..., 4 + joints] = 1.0
     scale[..., 4 + joints] = 0.1
-    # motor scale ~[0.8, 1.2]
+    # motor scale ~[0.9, 1.1]
     offset[..., 5 + joints] = 1.0
-    scale[..., 5 + joints] = 0.2
-    # delay steps: center at 6 (≈30 ms), scale 2 → O(1) for 4–8
-    offset[..., 6 + joints] = 6.0
+    scale[..., 5 + joints] = 0.1
+    # delay steps @5 ms: 2–6 (10–30 ms), center 4, scale 2 → O(1)
+    offset[..., 6 + joints] = 4.0
     scale[..., 6 + joints] = 2.0
     return (context - offset) / scale
