@@ -38,10 +38,31 @@ def main():
     parser.add_argument('--actor_obs', choices=('proprio', 'rep_state'),
                         help='Actor observation; rep_state reproduces the official 11-16 run.')
     parser.add_argument('--checkpoint', type=Path, help='Load weights/optimizers/step from a .pt')
-    parser.add_argument('--cap_mode', choices=('off', 'hard', 'soft'),
+    parser.add_argument('--cap_mode', choices=('off', 'hard', 'soft', 'adaptive'),
                         help='Per-rollout gradient weighting: off | hard cap | soft calibrated cap')
     parser.add_argument('--cap_k', type=float, help='Hard-cap k (default 10)')
     parser.add_argument('--softcap_json', type=Path, help='Calibration JSON produced by --calibrate')
+    # --- P1: online adaptive cap constant (cap_mode=adaptive) ---
+    parser.add_argument('--adaptive_beta', type=float,
+                        help='Fraction of the estimated noise budget the cap may spend (0..1)')
+    parser.add_argument('--adaptive_bands', type=int,
+                        help='Per-band agreement resolution over G/median (default 8)')
+    parser.add_argument('--adaptive_ema', type=float,
+                        help='EMA memory of the smoothed gradient used as the "repeat" (default 0.05)')
+    parser.add_argument('--adaptive_warmup', type=int,
+                        help='Updates to run uncapped before the controller starts (default 20)')
+    parser.add_argument('--adaptive_k_min', type=float)
+    parser.add_argument('--adaptive_k_max', type=float)
+    parser.add_argument('--adaptive_gain', type=float,
+                        help='EMA memory of the level (default 0.1 ~ ten updates)')
+    parser.add_argument('--adaptive_probe_size', type=int,
+                        help='Starts probed each time the controller measures (default 512)')
+    parser.add_argument('--adaptive_repeat', type=int,
+                        help='Independent rollouts per probed start (default 3)')
+    parser.add_argument('--adaptive_probe_every', type=int,
+                        help='Measure every N policy updates (default 1)')
+    parser.add_argument('--adaptive_decay', type=float,
+                        help='EMA memory of the per-band agreement (default 0.7)')
     parser.add_argument('--cap_target_mean', type=float,
                         help='Rescale cap weights to this mean (optional fairness control)')
     parser.add_argument('--calibrate', action='store_true',
@@ -64,6 +85,10 @@ def main():
                         help='KF measurement-noise floor (default 1e-6)')
     parser.add_argument('--rho_table', action='store_true',
                         help='Weight actor grads by predicted repeatability ρ̂(V,logG)×cap')
+    parser.add_argument('--rho_no_value', action='store_true',
+                        help='Drop the critic-value axis: ρ̂ becomes a 1-D function of logG only')
+    parser.add_argument('--rho_mode', choices=['scale', 'tau'], default=None,
+                        help="scale: w = cap * rho_hat (legacy); tau: the table sets the cap level")
     parser.add_argument('--rho_probe_size', type=int, default=None,
                         help='Probe subset size for ρ (default 512)')
     parser.add_argument('--rho_probe_interval', type=int, default=None,
@@ -76,16 +101,32 @@ def main():
     parser.add_argument('--rho_multi_sigma', type=float,
                         help='Action noise for the rho probes (default cfg.action_noise_std)')
     parser.add_argument('--rho_multi_floor', type=float, help='Lower clamp on rho (default 0)')
+    parser.add_argument('--fixed_horizon', type=int, default=None,
+                        help='Log a fixed-horizon normalized return over this many env steps '
+                             '(supplementary; does not change Train/episode_norm_return)')
+    parser.add_argument('--fixed_horizon_discount', action='store_true',
+                        help='Discount the fixed-horizon window like score_clips instead of '
+                             'counting every step equally')
     parser.add_argument('--eval', action='store_true',
                         help='Deterministic full-clip evaluation from --checkpoint; no training')
+    parser.add_argument('--evo', '--eval_only', dest='eval_only', action='store_true',
+                        help='Write one evaluation.json from --checkpoint and exit '
+                             '(alias of --eval; --evo is what the arm scripts call)')
+    parser.add_argument('--calibrate_adaptive', action='store_true',
+                        help='Probe the adaptive cap estimator on --checkpoint and exit')
+    parser.add_argument('--calibrate_states', type=int, default=256)
     parser.add_argument('--eval_output', type=Path)
     parser.add_argument('--eval_max_steps', type=int, default=20000)
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
     if args.calibrate and args.checkpoint is None:
         parser.error('--calibrate requires --checkpoint')
+    if args.evo:
+        args.eval = True
     if args.eval and args.calibrate:
         parser.error('--eval and --calibrate are mutually exclusive')
+    if args.calibrate_adaptive and args.checkpoint is None:
+        parser.error('--calibrate_adaptive requires --checkpoint')
     if args.eval and args.checkpoint is None:
         parser.error('--eval requires --checkpoint')
     if args.eval and not (args.motion_files or args.motion_dir):
@@ -128,8 +169,18 @@ def main():
         cfg.seed = args.seed
         if args.actor_obs is not None:
             cfg.actor_obs = args.actor_obs
+        if args.fixed_horizon is not None:
+            cfg.fixed_horizon = args.fixed_horizon
+        if args.fixed_horizon_discount:
+            cfg.fixed_horizon_discount = True
         if args.cap_mode is not None:
             cfg.cap_mode = args.cap_mode
+        for key in ('adaptive_beta', 'adaptive_bands', 'adaptive_ema', 'adaptive_warmup',
+                    'adaptive_k_min', 'adaptive_k_max', 'adaptive_gain',
+                    'adaptive_probe_size', 'adaptive_repeat',
+                    'adaptive_probe_every', 'adaptive_decay'):
+            if getattr(args, key, None) is not None:
+                setattr(cfg, key, getattr(args, key))
         if args.cap_k is not None:
             cfg.cap_k = args.cap_k
         if args.softcap_json is not None:
@@ -150,6 +201,10 @@ def main():
             cfg.grad_kf_r_min = float(args.grad_kf_r_min)
         if args.rho_table:
             cfg.rho_table = True
+        if args.rho_no_value:
+            cfg.rho_no_value = True
+        if args.rho_mode is not None:
+            cfg.rho_mode = args.rho_mode
         if args.rho_probe_size is not None:
             cfg.rho_probe_size = int(args.rho_probe_size)
         if args.rho_probe_interval is not None:
@@ -218,8 +273,11 @@ def main():
         (output / 'agent.json').write_text(json.dumps(asdict(cfg), indent=2))
         runner = AlignedRunner(env, cfg, output)
         if args.checkpoint is not None:
-            runner.load(args.checkpoint.resolve())
-        if not args.calibrate and not args.eval and args.checkpoint is not None:
+            if args.eval or args.calibrate or args.calibrate_adaptive:
+                runner.load_scorer(args.checkpoint.resolve())
+            else:
+                runner.load(args.checkpoint.resolve())
+        if not args.calibrate and not args.calibrate_adaptive and not args.eval and args.checkpoint is not None:
             if args.iterations is None:
                 raise ValueError('training from --checkpoint requires --iterations > checkpoint step')
             if cfg.iterations <= runner.steps:
@@ -237,6 +295,11 @@ def main():
             path = args.eval_output.resolve() if args.eval_output is not None else output / 'evaluation.json'
             path.write_text(json.dumps(report, indent=2))
             write_status(state='evaluated', evaluation=report)
+        elif args.calibrate_adaptive:
+            report = runner.calibrate_adaptive_cap(
+                states=args.calibrate_states,
+                output=args.eval_output.resolve() if args.eval_output is not None else None)
+            write_status(state='calibrated_adaptive', report=report)
         elif args.calibrate:
             curve = runner.calibrate_softcap(
                 states=args.calib_states, noise=args.calib_noise, sigma=args.calib_sigma,

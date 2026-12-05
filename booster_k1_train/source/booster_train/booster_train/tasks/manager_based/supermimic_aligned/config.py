@@ -31,6 +31,27 @@ class AlignedCfg:
     policy_batches: int = 1
     policy_batch_size: int = 4096
     horizon: int = 32
+    # Supplementary log metric: windowed discounted return over exactly this
+    # many real environment steps. Off by default so existing runs are
+    # bit-identical; Train/episode_norm_return is never affected.
+    fixed_horizon: int = 0
+    # Match ``score_clips`` (newest discounted least) instead of counting every
+    # step of the window equally.
+    fixed_horizon_discount: bool = False
+    # P1: online, probe-free cap constant. See adaptive_cap.py.
+    adaptive_beta: float = 0.5
+    adaptive_bands: int = 8
+    adaptive_ema: float = 0.05
+    adaptive_warmup: int = 20
+    adaptive_k_min: float = 1.0
+    adaptive_k_max: float = 10.0
+    adaptive_gain: float = 0.1
+    # Repeated independent rollouts of a random subset of starts: the only
+    # measurement the controller consumes (see adaptive_cap.StartBatch).
+    adaptive_probe_size: int = 512
+    adaptive_repeat: int = 3
+    adaptive_probe_every: int = 1
+    adaptive_decay: float = 0.7
     replay_steps: int = 1000
     replay_ratio: int = 16
     learning_rate: float = 2e-4
@@ -92,6 +113,16 @@ class AlignedCfg:
     rho_table_ema: float = 0.05
     rho_v_max: float = 10.0
     rho_v_bins: int = 8
+    # Drop the critic-value dimension: the table becomes a 1-D function of
+    # log10(G/median). The V dimension has no support in the paper's own
+    # measurement (Sec. IV-D) or in our A-D runs.
+    rho_no_value: bool = False
+    # 'scale': w_b = cap_b * rho_hat  (legacy; a near-constant rho_hat is absorbed
+    #          by the learning rate, so the cap stops binding.)
+    # 'tau':   the table sets the cap level per rollout, w_b = min(1, tau_b med/G_b)
+    #          with tau_b = k * rho_hat_b / max(rho_hat). The top band keeps the
+    #          paper's k, and a flat table degenerates to the plain hard cap.
+    rho_mode: str = 'scale'
     # Deterministic + cap + K noisy rollouts → rho weighted update.
     # Overrides rho_table: capped starts are dropped, survivors run K noisy
     # rollouts each, and the actor step is weighted by the measured rho.
@@ -133,8 +164,26 @@ class AlignedCfg:
         delay_lo, delay_hi = self.actuator_delay_steps
         if not 0 <= delay_lo <= delay_hi:
             raise ValueError('Invalid actuator delay')
-        if self.cap_mode not in ('off', 'hard', 'soft'):
-            raise ValueError("cap_mode must be 'off', 'hard' or 'soft'")
+        if self.cap_mode not in ('off', 'hard', 'soft', 'adaptive'):
+            raise ValueError("cap_mode must be 'off', 'hard', 'soft' or 'adaptive'")
+        if not 0 <= self.adaptive_beta <= 1:
+            raise ValueError('adaptive_beta must be in [0, 1]')
+        if not 0.01 <= self.adaptive_ema < 1:
+            raise ValueError('adaptive_ema must be in [0.01, 1)')
+        if self.adaptive_k_min <= 0 or self.adaptive_k_max < self.adaptive_k_min:
+            raise ValueError('adaptive_k bounds are invalid')
+        if not 0 < self.adaptive_gain <= 1:
+            raise ValueError('adaptive_gain must be in (0, 1]')
+        if not 0 < self.adaptive_decay <= 1:
+            raise ValueError('adaptive_decay must be in (0, 1]')
+        if self.adaptive_repeat < 2:
+            raise ValueError('adaptive_repeat must be >= 2 to estimate noise')
+        if self.adaptive_probe_size < 2 or self.adaptive_probe_every < 1:
+            raise ValueError('adaptive probe size/interval are invalid')
+        if self.cap_mode == 'adaptive' and self.stochastic_policy:
+            raise ValueError(
+                'cap_mode=adaptive needs the execution noise it measures: a '
+                'Gaussian actor adds its own, and there is no clean pass')
         if self.cap_k <= 0:
             raise ValueError('cap_k must be positive')
         if self.cap_target_mean is not None and self.cap_target_mean <= 0:
@@ -175,6 +224,10 @@ class AlignedCfg:
             raise ValueError('rho_probe_interval must be positive')
         if not 0 < self.rho_table_ema <= 1:
             raise ValueError('rho_table_ema must lie in (0, 1]')
+        if self.rho_mode not in ('scale', 'tau'):
+            raise ValueError(f"rho_mode must be 'scale' or 'tau', got {self.rho_mode!r}")
+        if self.rho_mode == 'tau' and (not self.rho_table or self.cap_mode == 'off'):
+            raise ValueError('rho_mode=tau requires rho_table with cap_mode hard/soft')
         if self.rho_v_max <= 0 or self.rho_v_bins < 1:
             raise ValueError('invalid rho_v_max / rho_v_bins')
         if self.rho_multi:

@@ -1,7 +1,18 @@
-"""Repeatability ρ table over critic value × log10(G / median).
+"""Repeatability ρ table over log10(G / median), optionally crossed with V.
 
-Rows: V clamped to [0, v_max], ``v_bins`` equal-width bins.
-Cols: fixed log10(G/median) edges at -0.5, 0, 0.5, 1.0 (5 bins).
+Two modes:
+
+* ``use_value=True`` (default, legacy): rows are critic value V clamped to
+  ``[0, v_max]`` in ``v_bins`` equal-width bins, cols are the 5 fixed
+  log10(G/median) edges.  The V dimension was never shown to add information
+  the gradient norm does not already carry -- the paper measures trust by band
+  of G and finds the state adds nothing (Sec. IV-D) -- so this mode is kept
+  only so old checkpoints load.
+
+* ``use_value=False``: a single row, i.e. the table is a 1-D function of
+  log10(G/median) only.  This is what ``--rho_no_value`` selects.
+
+Cols in both modes: fixed log10(G/median) edges at -0.5, 0, 0.5, 1.0 (5 bins).
 """
 from __future__ import annotations
 
@@ -78,11 +89,15 @@ def logg_col_ids(norms, median):
 
 
 class RepeatabilityTable:
-    def __init__(self, v_bins=8, v_max=10.0, ema=0.05, init_value=0.9, device='cpu'):
-        self.v_bins = int(v_bins)
-        self.v_max = float(v_max)
+    def __init__(self, v_bins=8, v_max=10.0, ema=0.05, init_value=0.9, device='cpu',
+                 use_value=True):
         self.ema = float(ema)
         self.init_value = float(init_value)
+        self.use_value = bool(use_value)
+        self.v_max = float(v_max)
+        # 1-D mode collapses every start onto row 0, so the table stops being a
+        # function of the critic's value.
+        self.v_bins = int(v_bins) if self.use_value else 1
         self.cols = 5
         self.device = torch.device(device)
         # Prior fill; NaN cells (if any) still fall back to column / global mean.
@@ -90,6 +105,11 @@ class RepeatabilityTable:
             (self.v_bins, self.cols), self.init_value, device=self.device)
         self.counts = torch.zeros((self.v_bins, self.cols), device=self.device)
         self.updates = 0
+
+    def _rows(self, values):
+        if not self.use_value:
+            return torch.zeros_like(values.detach().float(), dtype=torch.long)
+        return value_row_ids(values, self.v_max, self.v_bins)
 
     def _filled_mean(self, values):
         mask = torch.isfinite(values)
@@ -100,7 +120,7 @@ class RepeatabilityTable:
     @torch.no_grad()
     def lookup(self, values, norms, median):
         """Predict ρ̂ for each sample from the current table (with fallbacks)."""
-        rows = value_row_ids(values, self.v_max, self.v_bins)
+        rows = self._rows(values)
         cols = logg_col_ids(norms, median)
         pred = self.table[rows, cols].clone()
         missing = ~torch.isfinite(pred)
@@ -123,7 +143,7 @@ class RepeatabilityTable:
         """EMA-update cells; average duplicate (row,col) hits in this batch first."""
         if rho.numel() == 0:
             return
-        rows = value_row_ids(values, self.v_max, self.v_bins)
+        rows = self._rows(values)
         cols = logg_col_ids(norms, median)
         rho = rho.detach().float().reshape(-1).to(self.device)
         rows = rows.to(self.device)
@@ -159,6 +179,7 @@ class RepeatabilityTable:
             'v_bins': self.v_bins,
             'v_max': self.v_max,
             'ema': self.ema,
+            'use_value': self.use_value,
         }
 
     def load_state_dict(self, data):

@@ -67,3 +67,32 @@ def test_stack_action_grads_shape():
     grads = [torch.randn(4, 6) for _ in range(3)]
     stacked = stack_action_grads(grads)
     assert stacked.shape == (4, 18)
+
+
+def test_no_value_table_is_one_dimensional():
+    torch.manual_seed(0)
+    table = RepeatabilityTable(use_value=False)
+    # A single row of 5 logG cells, regardless of the cfg's v_bins.
+    assert table.table.shape == (1, 5)
+    assert table.v_bins == 1
+    g = torch.randn(64, 32)
+    med = g.norm(dim=-1).median()
+    table.update(torch.rand(64) * 10, g.norm(dim=-1), med, torch.rand(64))
+    # The critic value must not change the prediction anymore.
+    norms = torch.rand(64) * 5
+    a = table.lookup(torch.zeros(64), norms, med)
+    b = table.lookup(torch.full((64,), 9.9), norms, med)
+    assert torch.allclose(a, b)
+
+
+def test_value_table_still_uses_value():
+    torch.manual_seed(0)
+    table = RepeatabilityTable(use_value=True)
+    assert table.table.shape == (8, 5)
+    g = torch.randn(64, 32)
+    med = g.norm(dim=-1).median()
+    table.update(torch.rand(64) * 10, g.norm(dim=-1), med, torch.rand(64))
+    norms = torch.rand(64) * 5
+    a = table.lookup(torch.zeros(64), norms, med)
+    b = table.lookup(torch.full((64,), 9.9), norms, med)
+    assert not torch.allclose(a, b)

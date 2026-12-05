@@ -70,6 +70,26 @@ class Learner(nn.Module):
             self.softcap = {'x0': float(curve['x0']), 'alpha': float(curve['alpha'])}
         if cfg.cap_mode == 'soft' and self.softcap is None:
             raise ValueError('cap_mode=soft requires a readable softcap_json')
+        self.adaptive_cap = None
+        if cfg.cap_mode == 'adaptive':
+            # P1: the cap constant is re-estimated every update from the same
+            # gradients, instead of fitted once offline. See adaptive_cap.py.
+            from .adaptive_cap import AdaptiveCap
+            self.adaptive_cap = AdaptiveCap(
+                beta=cfg.adaptive_beta, bands=cfg.adaptive_bands,
+                ema=cfg.adaptive_ema, warmup=cfg.adaptive_warmup,
+                k_min=cfg.adaptive_k_min, k_max=cfg.adaptive_k_max,
+                gain=cfg.adaptive_gain, decay=cfg.adaptive_decay, device=device)
+            self.adaptive_cap.every = int(cfg.adaptive_probe_every)
+            self.adaptive_cap.repeat = int(cfg.adaptive_repeat)
+            # Repeated independent rollouts of the same starts: the one extra
+            # cost of the controller (~1-2% of a step) and the only
+            # measurement it consumes.
+            from .adaptive_cap import StartBatch
+            self.adaptive_pair = StartBatch(
+                self, starts=cfg.adaptive_probe_size,
+                repeat=cfg.adaptive_repeat,
+                every=cfg.adaptive_probe_every, seed=cfg.seed)
         self.model_step = self._model_step
         self.imagined_step = self._imagined_step
         if cfg.compile_mode and torch.device(device).type == 'cuda':
@@ -111,8 +131,6 @@ class Learner(nn.Module):
         done = termination_probability(
             next_aux[..., :3], next_aux[..., 3:7], ref_pos[:, self.anchor], ref_quat[:, self.anchor],
             self.cfg.anchor_pos_threshold, self.cfg.anchor_ori_threshold, self.cfg.termination_softness)
-        values = torch.stack([terms[name] for name in REWARD_NAMES], -1)
-        return next_aux, next_rep, terms['total'], done, values
         values = torch.stack([terms[name] for name in REWARD_NAMES], -1)
         return next_aux, next_rep, terms['total'], done, values
 

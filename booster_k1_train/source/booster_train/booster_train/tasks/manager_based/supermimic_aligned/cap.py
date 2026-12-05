@@ -43,9 +43,39 @@ def soft_weights(norms, curve):
     return 1.0 / (1.0 + (x / max(x0, 1e-6)).pow(alpha)), median
 
 
-def cap_weights(norms, cfg, curve=None):
+def tau_weights(norms, rho_hat, cfg):
+    """Cap whose threshold is set per rollout by the repeatability table.
+
+    The paper caps every rollout at one level, ``k * med(G)``, and names that
+    level chosen rather than derived (paper Sec. VII).  The ρ table measures,
+    band by band, how much of a gradient a second rollout reproduces, so it can
+    set that level instead:
+
+        τ_b = k * ρ̂_b / max(ρ̂),   w_b = min(1, τ_b * med(G) / G_b).
+
+    Normalising by ``max(ρ̂)`` keeps the most repeatable band at exactly the
+    paper's k, so the low-norm rollouts the tests call real are untouched and
+    only the band with the least support is capped harder.  Unlike multiplying
+    the weight by ρ̂, which scales the whole update by the mean of the table
+    (~0.45 here) and so is absorbed by the learning rate, this leaves a
+    constant-ρ̂ table as the plain hard cap.
+    """
+    median = norms.median().clamp_min(1e-12)
+    k = float(cfg.cap_k)
+    top = rho_hat.max().clamp_min(1e-6)
+    tau = (k * rho_hat / top).clamp_min(1e-6)
+    weights = (tau * median / norms.clamp_min(1e-12)).clamp(max=1.0)
+    return weights, median
+
+
+def cap_weights(norms, cfg, curve=None, k=None):
+    """Per-rollout weights. ``k`` overrides ``cfg.cap_k`` for the adaptive mode."""
     if cfg.cap_mode == 'hard':
         weights, median = hard_weights(norms, cfg.cap_k)
+    elif cfg.cap_mode == 'adaptive':
+        # The online controller supplies k; see adaptive_cap.py for why the
+        # constant should not be fitted once and frozen.
+        weights, median = hard_weights(norms, cfg.cap_k if k is None else k)
     elif cfg.cap_mode == 'soft':
         if curve is None:
             raise ValueError('soft cap needs a calibration curve')
@@ -362,12 +392,72 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
     raw_norms = grad_norm(grads)
     # Paper: weight by 1/q before applying the cap to the weighted norms.
     weighted_norms = raw_norms * is_weight
-    weights, median = cap_weights(weighted_norms, cfg, getattr(learner, 'softcap', None))
-    scale = weights * is_weight
-
+    rho_mode = str(getattr(cfg, 'rho_mode', 'scale'))
     rho_hat = None
     rho_metrics = {}
     probe_pack = None
+    if (getattr(cfg, 'rho_table', False)
+            and getattr(learner, 'rho_table', None) is not None
+            and rho_mode == 'tau'):
+        # Predict with the *old* table, then let it set the per-rollout threshold.
+        # This replaces cap_weights below instead of scaling its output.
+        rho_hat = learner.rho_table.lookup(
+            start_values, raw_norms, raw_norms.median().clamp_min(1e-12))
+        weights, median = tau_weights(weighted_norms, rho_hat, cfg)
+        rho_metrics = {
+            'Policy/rho_hat_mean': rho_hat.mean().detach(),
+            'Policy/rho_hat_min': rho_hat.min().detach(),
+            'Policy/rho_hat_max': rho_hat.max().detach(),
+            'Policy/tau_mean': (float(cfg.cap_k) * rho_hat
+                                / rho_hat.max().clamp_min(1e-6)).mean().detach(),
+            'Policy/start_value_mean': start_values.mean().detach(),
+        }
+    else:
+        controller = getattr(learner, 'adaptive_cap', None) if cfg.cap_mode == 'adaptive' else None
+        if controller is not None:
+            # Band statistics come from this update's gradients (as the step
+            # uses them, so IS weighting is included). The agreement does not:
+            # it comes from ``adaptive_repeat`` independent rollouts of a random
+            # subset of starts, taken every ``adaptive_probe_every`` updates for
+            # ~1-3% of a step. Between probes the controller carries its last
+            # measurement forward, so a level change takes a few hundred
+            # updates to act -- the scale at which repeatability really moves.
+            sampler = getattr(learner, 'adaptive_pair', None)
+            record = None
+            if sampler is not None and sampler.due():
+                record = sampler.sample(state, context, phase, seed_previous)
+                if record is not None:
+                    record = record[0]
+            controller.observe(
+                stack_action_grads([is_weight[:, None] * g.detach() for g in grads]),
+                weighted_norms, paired=record)
+            if sampler is not None:
+                sampler.calls += 1
+        if controller is not None:
+            weights, median = controller.weights(weighted_norms)
+            kept = ((weights * weighted_norms).sum()
+                    / weighted_norms.sum().clamp_min(1e-12))
+            controller.record(kept=float(kept))
+        else:
+            weights, median = cap_weights(
+                weighted_norms, cfg, getattr(learner, 'softcap', None))
+        if controller is not None:
+            rho_metrics = {
+                'Policy/adaptive_k': controller.k,
+                'Policy/adaptive_k_target': controller.target(),
+                'Policy/adaptive_k_min': controller.k_min,
+                'Policy/adaptive_k_max': controller.k_max,
+                'Policy/adaptive_beta': controller.beta,
+                'Policy/adaptive_agreement_mean': controller.agreement.detach().mean(),
+                'Policy/adaptive_agreement_min': controller.agreement.detach().min(),
+                'Policy/adaptive_share_top': controller.share.detach()[-1],
+                'Policy/adaptive_measured': float(controller.measured),
+                'Policy/adaptive_kept': float(weights.mul(weighted_norms).sum()
+                                              / weighted_norms.sum().clamp_min(1e-12)),
+            }
+    adaptive_metrics = rho_metrics
+    scale = weights * is_weight
+
     rho_table = getattr(learner, 'rho_table', None)
     repeats = int(getattr(cfg, 'rho_repeats', 1) or 1)
     if getattr(cfg, 'rho_probe_weighted', False) and repeats > 1:
@@ -419,7 +509,8 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
             'Policy/rho_start_cap_weight_mean': weights_g[capped].mean().detach()
             if capped.any() else weights_g.new_zeros(()),
         }
-    elif getattr(cfg, 'rho_table', False) and rho_table is not None:
+    elif (getattr(cfg, 'rho_table', False) and rho_table is not None
+          and rho_mode != 'tau'):
         # Predict with the *old* table, then optionally probe for an EMA update later.
         rho_hat = rho_table.lookup(start_values, raw_norms, median)
         scale = scale * rho_hat
@@ -428,6 +519,10 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
             'Policy/rho_hat_min': rho_hat.min().detach(),
             'Policy/start_value_mean': start_values.mean().detach(),
         }
+
+    # The probe drives the EMA update in both modes: 'tau' sets the threshold
+    # from it, 'scale' multiplies the weight by it.
+    if (getattr(cfg, 'rho_table', False) and rho_table is not None):
         probe_every = max(1, int(getattr(cfg, 'rho_probe_interval', 1)))
         if learner.updates % probe_every == 0:
             batch = int(raw_norms.shape[0])
@@ -519,7 +614,7 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
         'Policy/entropy': entropy_return.detach().mean(),
         'Policy/survival_at_horizon': survival_mean,
         'Loss/value_function': value_loss,
-        'Policy/cap_mode': 1.0 if cfg.cap_mode == 'hard' else 2.0,
+        'Policy/cap_mode': {'hard': 1.0, 'soft': 2.0, 'adaptive': 3.0}.get(cfg.cap_mode, 0.0),
         'Policy/grad_median': median.detach(),
         'Policy/grad_p99': torch.quantile(raw_norms, 0.99).detach(),
         'Policy/grad_p995': torch.quantile(raw_norms, 0.995).detach(),
@@ -531,6 +626,7 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
         'Policy/raw_grad_median': raw_norms.median().detach(),
     }
     result.update(kf_metrics)
+    result.update(adaptive_metrics)
     result.update(rho_metrics)
     result.update({f'Imagined_Reward/{name}': value / cfg.horizon
                    for name, value in zip(REWARD_NAMES, term_total)})
