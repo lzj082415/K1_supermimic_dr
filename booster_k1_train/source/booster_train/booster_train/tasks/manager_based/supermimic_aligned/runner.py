@@ -58,7 +58,7 @@ class AlignedRunner:
         obs_dim = actor_obs_dim(joints, cfg.actor_obs)
         default_q = getattr(env, '_sm_nominal_q', robot.data.default_joint_pos[0]).detach().float()
         self.default_q = default_q.to(self.device)
-        self.dynamics = Dynamics(joints, context_dim, cfg.dynamics_hidden, scale, offset).to(self.device)
+        self.dynamics = self._build_dynamics(env, cfg, joints, scale, offset).to(self.device)
         self.actor = Actor(joints, goal_dim, cfg.latent_dim, cfg.actor_hidden, cfg.stochastic_policy,
                            cfg.log_std_min, cfg.log_std_max, cfg.log_std_init, obs_dim).to(self.device)
         self.critic = Critic(rep_dim + world_goal_dim + context_dim, cfg.critic_hidden).to(self.device)
@@ -107,6 +107,10 @@ class AlignedRunner:
                 hard_frac=cfg.model_rank_hard_frac,
                 no_reset_tail=cfg.model_rank_no_reset_tail)
         env.action_manager.get_term('joint_pos').cfg.noise_std = 0.
+
+    def _build_dynamics(self, env, cfg, joints, scale, offset):
+        """World model constructor, overridden by attention variants."""
+        return Dynamics(joints, env._sm_context.shape[-1], cfg.dynamics_hidden, scale, offset)
 
     def _normalize_context(self, context):
         return normalize_context(context)
