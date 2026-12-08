@@ -52,12 +52,20 @@ source "${SCRIPT_DIR}/env.sh"
 TASK="${TASK:-Booster-K1-MultiMotion-SuperMimicDr-v0}"
 DATA_ROOT="${DATA_ROOT:-/root/gpufree-data}"
 ARCHIVE_DIR="${ARCHIVE_DIR:-${DATA_ROOT}/k1_cmu_lafan_accad_proprio_dr_push_delay20_40_vanilla_s42_i32000_20261125-214548}"
-ARCHIVE_CONFIG="${ARCHIVE_CONFIG:-${ARCHIVE_DIR}/agent.json}"
+if [ -z "${ARCHIVE_CONFIG:-}" ]; then
+    if [ -f "${ARCHIVE_DIR}/agent.json" ]; then
+        ARCHIVE_CONFIG="${ARCHIVE_DIR}/agent.json"
+    else
+        ARCHIVE_CONFIG="${SCRIPT_DIR}/k1_deploy_vanilla_s42_agent.json"
+    fi
+fi
 
 SEED1="${SEED1:-42}"
 SEED2="${SEED2:-7854}"
 SEED3="${SEED3:-80644}"
 STEPS="${STEPS:-1-9}"
+RESUME_STEP="${RESUME_STEP:-}"
+RESUME_CKPT="${RESUME_CKPT:-}"
 
 ITERATIONS="${ITERATIONS:-32000}"
 SAVE_INTERVAL="${SAVE_INTERVAL:-4000}"
@@ -130,6 +138,17 @@ if [ "$SMOKE" = "1" ]; then
     COMPILE_MODE="${SMOKE_COMPILE_MODE:-none}"
     MIN_FREE_GB="${SMOKE_MIN_FREE_GB:-1}"
     SMOKE_TAG="_smoke"
+fi
+
+if [ -n "$RESUME_STEP" ] || [ -n "$RESUME_CKPT" ]; then
+    if ! [[ "$RESUME_STEP" =~ ^[1-9]$ ]]; then
+        echo "RESUME_STEP 必须为 1..9 的整数，收到: '${RESUME_STEP}'" >&2
+        exit 1
+    fi
+    if [ -z "$RESUME_CKPT" ] || [ ! -s "$RESUME_CKPT" ]; then
+        echo "RESUME_CKPT 权重不存在或为空: '${RESUME_CKPT}'" >&2
+        exit 1
+    fi
 fi
 
 if ! nvidia-smi -L 2>/dev/null | grep -q 'NVIDIA'; then
@@ -412,6 +431,11 @@ run_step() {
     if [[ "$policy_tag" == gauss* ]]; then
         cmd+=(--init_action_std "$INIT_ACTION_STD")
     fi
+    local resume_note="scratch"
+    if [ -n "$RESUME_STEP" ] && [ "$step" = "$RESUME_STEP" ]; then
+        cmd+=(--checkpoint "$RESUME_CKPT")
+        resume_note="${RESUME_CKPT}"
+    fi
     if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
         cmd+=("${EXTRA_ARGS[@]}")
     fi
@@ -422,6 +446,7 @@ run_step() {
         echo "===== [Step ${step}/9 | ${phase}] 开始 $(date -Iseconds)"
         echo "实验说明: seed=${seed} | ${desc}"
         echo "世界模型: ${world} | cap_mode=${cap_mode} (cap_k=${CAP_K}) | policy=${policy_tag} | compile=${COMPILE_MODE}"
+        echo "起始权重: ${resume_note}"
         echo "动作库  : ${MOTION_DIR} (${CLIPS} 条)"
         echo "超参    : iterations=${ITERATIONS} save_interval=${SAVE_INTERVAL} device=${DEVICE} smoke=${SMOKE}"
         echo "输出目录: ${out}"
