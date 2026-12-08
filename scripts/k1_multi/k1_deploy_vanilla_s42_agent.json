@@ -1,0 +1,86 @@
+{
+  "seed": 42,
+  "num_envs": 4096,
+  "iterations": 32000,
+  "save_interval": 1000,
+  "log_interval": 10,
+  "history_length": 1,
+  "actor_obs": "proprio",
+  "goal_frames": 10,
+  "goal_stride": 5,
+  "latent_dim": 32,
+  "dynamics_hidden": [
+    2048,
+    2048,
+    2048
+  ],
+  "actor_hidden": [
+    2048,
+    1024,
+    512,
+    256
+  ],
+  "critic_hidden": [
+    256,
+    128
+  ],
+  "model_window": 8,
+  "model_batches": 10,
+  "model_batch_size": 2048,
+  "policy_batches": 1,
+  "policy_batch_size": 4096,
+  "horizon": 32,
+  "replay_steps": 1000,
+  "replay_ratio": 16,
+  "learning_rate": 0.0002,
+  "actor_beta2": 0.95,
+  "gamma": 0.99,
+  "gae_lambda": 0.95,
+  "grad_norm": 1.0,
+  "actor_grad_value": 0.1,
+  "action_noise_std": 0.1,
+  "stochastic_policy": false,
+  "entropy_alpha": 0.0,
+  "log_std_min": -5.0,
+  "log_std_max": -1.0,
+  "log_std_init": -2.302585092994046,
+  "termination_softness": 0.05,
+  "anchor_pos_threshold": 0.25,
+  "anchor_ori_threshold": 0.8,
+  "decimation": 4,
+  "dt": 0.02,
+  "actuator_delay_steps": [
+    4,
+    8
+  ],
+  "replay_device": "cpu",
+  "nominal_root_pos": 0.01,
+  "nominal_root_ori": 0.02,
+  "nominal_joint_pos": 0.1,
+  "nominal_joint_vel": 3.14,
+  "critic_epochs": 5,
+  "critic_minibatches": 4,
+  "compile_mode": "reduce-overhead",
+  "observation_noise": true,
+  "push_interval_s": [
+    2.0,
+    4.0
+  ],
+  "push_speed_range": [
+    0.2,
+    0.3
+  ],
+  "friction_range": [
+    0.3,
+    0.8
+  ],
+  "mass_scale_range": [
+    0.9,
+    1.1
+  ],
+  "com_scale": 0.1,
+  "motor_scale_range": [
+    0.8,
+    1.2
+  ]
+}
