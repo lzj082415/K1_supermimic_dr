@@ -1,9 +1,9 @@
-"""Aligned K1 multi-motion task with the attention world model."""
+"""DR K1 multi-motion task with the attention world model."""
 import gymnasium as gym
 
 _ENV = 'booster_train.tasks.manager_based.supermimic_legacy.env:SuperMimicEnv'
-_SCENE = ('booster_train.tasks.manager_based.supermimic_legacy.robots.k1.multi_motion.env_cfg:'
-          'SuperMimicMultiMotionEnvCfg')
+_SCENE = ('booster_train.tasks.manager_based.supermimic_dr.robots.k1.multi_motion.env_cfg:'
+          'SuperMimicDrEnvCfg')
 
 gym.register(
     id='Booster-K1-MultiMotion-WmAttn-v0',

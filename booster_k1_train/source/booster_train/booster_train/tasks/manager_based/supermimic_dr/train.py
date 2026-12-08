@@ -31,7 +31,7 @@ def main():
     parser.add_argument('--num_envs', type=int)
     parser.add_argument('--iterations', type=int)
     parser.add_argument('--save_interval', type=int)
-    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--seed', type=int)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--smoke', action='store_true')
     parser.add_argument('--task', default='Booster-K1-MultiMotion-SuperMimicDr-v0')
@@ -39,6 +39,10 @@ def main():
     parser.add_argument('--motion_files', nargs='+')
     parser.add_argument('--actuator_delay_steps', type=int, nargs=2, metavar=('LO', 'HI'),
                         help='Physics-step actuator delay range (5 ms each). Default from cfg.')
+    parser.add_argument('--friction_range', type=float, nargs=2, metavar=('LO', 'HI'),
+                        help='Foot dynamic friction range for reset DR. Default from cfg (0.5 0.8).')
+    parser.add_argument('--motor_scale_range', type=float, nargs=2, metavar=('LO', 'HI'),
+                        help='Motor / PD gain scale range for reset DR. Default from cfg.')
     parser.add_argument('--policy_batch_size', type=int,
                         help='Start states per policy update (default 4096; rho_multi uses 512/1024)')
     parser.add_argument('--learning_rate', type=float)
@@ -53,6 +57,10 @@ def main():
     parser.add_argument('--no_rho_table', dest='rho_table', action='store_false')
     parser.add_argument('--rho_probe_size', type=int)
     parser.add_argument('--rho_probe_interval', type=int)
+    parser.add_argument('--rho_no_value', action='store_true', default=None,
+                        help='Drop the critic-value axis: rho becomes 1-D in logG')
+    parser.add_argument('--rho_mode', choices=['scale', 'tau'], default=None,
+                        help='scale: w = cap * rho_hat; tau: the table sets the cap level')
     parser.add_argument('--rho_multi', action='store_true', default=None,
                         help='Weight grads by measured multi-rollout repeatability (no table)')
     parser.add_argument('--rho_multi_k', type=int, help='Noisy rollouts per start (K >= 2)')
@@ -71,8 +79,16 @@ def main():
                         help='Resume dynamics/actor/critic/optimizers and step counter from this .pt')
     parser.add_argument('--extra_iterations', type=int,
                         help='If set with --checkpoint, train this many more steps past the ckpt step.')
+    parser.add_argument('--archive-config', type=Path, help='Use the archived agent.json as the configuration base.')
+    parser.add_argument('--online-world', choices=['vanilla', 'queue'],
+                        help='Online DR world model mode (vanilla MLP or explicit action queue) '
+                             'with archive-compatible goals and radian encoder bias.')
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
+    if args.online_world and args.checkpoint is not None and args.extra_iterations is None and args.iterations is None:
+        parser.error('--online-world with --checkpoint requires --extra_iterations or --iterations')
+    if args.archive_config is not None and not args.archive_config.is_file():
+        parser.error(f'--archive-config not found: {args.archive_config}')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     app = AppLauncher(args).app
@@ -97,21 +113,37 @@ def main():
         from booster_train.tasks.manager_based.supermimic_dr.runner import DrRunner
         cfg = load_cfg_from_registry(args.task, 'supermimic_cfg_entry_point')
         env_cfg = load_cfg_from_registry(args.task, 'env_cfg_entry_point')
+        if args.archive_config:
+            cfg = type(cfg)(**json.loads(args.archive_config.read_text()))
+        if args.online_world:
+            cfg.online_world = args.online_world
         if args.smoke:
+            widths = cfg.dynamics_hidden, cfg.actor_hidden, cfg.critic_hidden
             cfg.smoke()
+            if args.online_world and args.checkpoint is not None:
+                # Exercise full checkpoint migration with the short smoke budget.
+                cfg.dynamics_hidden, cfg.actor_hidden, cfg.critic_hidden = widths
         for key in ('num_envs', 'iterations', 'save_interval'):
             if getattr(args, key) is not None:
                 setattr(cfg, key, getattr(args, key))
-        cfg.seed = args.seed
+        if args.seed is not None:
+            cfg.seed = args.seed
         if args.actuator_delay_steps is not None:
             cfg.actuator_delay_steps = tuple(args.actuator_delay_steps)
+        if args.friction_range is not None:
+            cfg.friction_range = tuple(args.friction_range)
+        if args.motor_scale_range is not None:
+            cfg.motor_scale_range = tuple(args.motor_scale_range)
         for key in ('policy_batch_size', 'learning_rate', 'compile_mode', 'cap_mode',
                     'cap_k', 'rho_probe_size', 'rho_probe_interval', 'rho_multi',
                     'rho_multi_k', 'rho_multi_sigma', 'rho_multi_floor',
                     'rho_probe_weighted', 'rho_repeats', 'horizon',
-                    'stochastic_policy', 'action_noise_std', 'rho_table'):
+                    'stochastic_policy', 'action_noise_std', 'rho_table',
+                    'rho_no_value', 'rho_mode'):
             value = getattr(args, key)
             if value is not None:
+                if key == 'compile_mode' and value == 'none':
+                    value = None
                 setattr(cfg, key, value)
         checkpoint = args.checkpoint.resolve() if args.checkpoint is not None else None
         if checkpoint is not None and not checkpoint.is_file():
@@ -151,8 +183,11 @@ def main():
         env.sim.forward()
         env.scene.update(env.step_dt)
         dump_yaml(str(output / 'env.yaml'), env_cfg)
-        (output / 'agent.json').write_text(json.dumps(asdict(cfg), indent=2))
-        runner = DrRunner(env, cfg, output)
+        runner_type = DrRunner
+        if args.online_world:
+            from booster_train.tasks.manager_based.supermimic_dr.online_queue import OnlineDrRunner
+            runner_type = OnlineDrRunner
+        runner = runner_type(env, cfg, output)
         if checkpoint is not None:
             runner.load(checkpoint)
             if extra_iterations is not None:
@@ -161,9 +196,15 @@ def main():
                 cfg.iterations = args.iterations
             if runner.steps >= cfg.iterations:
                 raise ValueError(f'checkpoint step {runner.steps} already reached iterations {cfg.iterations}')
+        if args.online_world:
+            # A larger first layer consumes a different number of random draws
+            # during construction. Start matched stochastic streams at collection.
+            torch.manual_seed(cfg.seed)
+        (output / 'agent.json').write_text(json.dumps(asdict(cfg), indent=2))
         write_status(state='running', num_envs=cfg.num_envs, iterations=cfg.iterations,
                      stochastic=cfg.stochastic_policy, updates_per_step=cfg.updates_per_vector_step,
                      compile_mode=cfg.compile_mode,
+                     cap_mode=cfg.cap_mode, cap_k=cfg.cap_k,
                      actuator_delay_steps=list(cfg.actuator_delay_steps),
                      actor_obs=cfg.actor_obs,
                      observation_noise=cfg.observation_noise,
@@ -172,14 +213,14 @@ def main():
                      mass_scale_range=list(cfg.mass_scale_range),
                      motor_scale_range=list(cfg.motor_scale_range),
                      resume_from=str(checkpoint) if checkpoint is not None else None,
-                     resume_step=runner.steps)
+                     resume_step=runner.steps, **runner._checkpoint_metadata())
         runner.learn(lambda row: write_status(iteration=row['iteration'], updates=row['updates']))
         if hasattr(runner, 'sync_tensorboard'):
             runner.sync_tensorboard()
         write_status(state='complete')
     except KeyboardInterrupt:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        if runner is not None:
+        if runner is not None and (not args.online_world or hasattr(runner, 'online_study')):
             runner.save('model_interrupt.pt')
         write_status(state='stopped_by_user')
         exit_code = 130

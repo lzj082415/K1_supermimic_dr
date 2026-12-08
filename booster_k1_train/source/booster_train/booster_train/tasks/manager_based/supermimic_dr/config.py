@@ -21,9 +21,16 @@ class DrCfg(AlignedCfg):
     mass_scale_range: tuple = (0.9, 1.1)
     com_scale: float = 0.1
     motor_scale_range: tuple = (0.9, 1.1)
+    online_world: str | None = None
 
     def validate(self):
         super().validate()
+        if self.online_world not in (None, 'vanilla', 'queue'):
+            raise ValueError('Invalid online world model mode')
+        if self.online_world and (self.rho_table or self.rho_multi or
+                                  self.rho_probe_weighted or self.grad_kf or self.start_draw or
+                                  self.model_ranked_reset or self.actor_obs != 'proprio'):
+            raise ValueError('online_world supports proprio with cap_mode off/hard/soft only')
         if self.push_interval_s[0] <= 0 or self.push_interval_s[0] > self.push_interval_s[1]:
             raise ValueError('Invalid push interval')
         low, high = self.push_speed_range

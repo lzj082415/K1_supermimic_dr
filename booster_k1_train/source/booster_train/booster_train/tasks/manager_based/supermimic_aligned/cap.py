@@ -68,14 +68,9 @@ def tau_weights(norms, rho_hat, cfg):
     return weights, median
 
 
-def cap_weights(norms, cfg, curve=None, k=None):
-    """Per-rollout weights. ``k`` overrides ``cfg.cap_k`` for the adaptive mode."""
+def cap_weights(norms, cfg, curve=None):
     if cfg.cap_mode == 'hard':
         weights, median = hard_weights(norms, cfg.cap_k)
-    elif cfg.cap_mode == 'adaptive':
-        # The online controller supplies k; see adaptive_cap.py for why the
-        # constant should not be fitted once and frozen.
-        weights, median = hard_weights(norms, cfg.cap_k if k is None else k)
     elif cfg.cap_mode == 'soft':
         if curve is None:
             raise ValueError('soft cap needs a calibration curve')
@@ -184,7 +179,7 @@ def _paired_noise(action, seeds, step):
 
 
 def rollout_grads(learner, state, context, phase, previous, noise='none', sigma=0.0,
-                  noise_seed=None, probe_batch=None):
+                  noise_seed=None, probe_batch=None, queue=()):
     """Action gradients of one imagined rollout, optionally with probe noise.
 
     ``noise='obs'`` perturbs the actor observation only; the world model still
@@ -206,7 +201,7 @@ def rollout_grads(learner, state, context, phase, previous, noise='none', sigma=
     survival = state.new_ones(state.shape[0])
     ret = state.new_zeros(state.shape[0])
     for t in range(cfg.horizon):
-        world_goal, actor_goal = goals_from_reference(
+        world_goal, actor_goal = learner.goal_features(
             learner.reference, phase, aux[..., :3], aux[..., 3:7],
             cfg.goal_frames, cfg.goal_stride)
         # Expose this rollout's own context rows so DR runners can apply the
@@ -229,12 +224,14 @@ def rollout_grads(learner, state, context, phase, previous, noise='none', sigma=
                 action = action + sigma * _probe_noise(action, generator, noise_blocks)
         actions.append(action)
         next_aux, next_rep, reward, done, _ = learner.imagined_step(
-            aux, rep, action, previous, context, phase)
+            aux, rep, action, previous, context, phase, *queue)
+        if queue:
+            queue = learner.dynamics.enqueue(action, *queue)
         ret = ret + cfg.gamma ** t * survival * reward
         survival = survival * (1 - done)
         phase = torch.minimum(phase + 1, learner.reference.last_frame_of(phase))
         aux, rep, previous = next_aux, next_rep, action
-    world_goal, _ = goals_from_reference(
+    world_goal, _ = learner.goal_features(
         learner.reference, phase, aux[..., :3], aux[..., 3:7],
         cfg.goal_frames, cfg.goal_stride)
     bootstrap = learner.critic(learner._critic_features(rep, world_goal, context)).clamp(max=learner.value_max)
@@ -267,7 +264,7 @@ def kalman_fuse_weights(z, r_min=1e-6):
 
 # --------------------------------------------------------------------------- capped update
 def _probe_rho_two_pass(learner, seed_state, seed_context, seed_phase, seed_previous,
-                        probe_idx, probe_n, main_grads):
+                        probe_idx, probe_n, main_grads, seed_queue=()):
     """ρ from two independent rollouts of the probed starts.
 
     Gaussian policy: the main rollout already holds one draw, so only a second
@@ -279,10 +276,11 @@ def _probe_rho_two_pass(learner, seed_state, seed_context, seed_phase, seed_prev
     cfg = learner.cfg
     if cfg.stochastic_policy:
         g1_stack = stack_action_grads([g.detach() for g in main_grads])[probe_idx]
+        probe_queue = tuple(q[probe_idx] for q in seed_queue) if seed_queue else ()
         g2 = rollout_grads(
             learner, seed_state[probe_idx], seed_context[probe_idx],
             seed_phase[probe_idx], seed_previous[probe_idx],
-            noise='none', sigma=0.0)
+            noise='none', sigma=0.0, queue=probe_queue)
         return estimate_rho(g1_stack, stack_action_grads([g.detach() for g in g2]))
 
     sigma = float(cfg.action_noise_std)
@@ -291,16 +289,17 @@ def _probe_rho_two_pass(learner, seed_state, seed_context, seed_phase, seed_prev
     # so each half reproduces the standalone draw exactly instead of depending
     # on the fused batch width.
     probe_seed = int(torch.randint(0, 2 ** 62, (1,)).item())
+    doubled_queue = tuple(q[doubled] for q in seed_queue) if seed_queue else ()
     g_both = rollout_grads(
         learner, seed_state[doubled], seed_context[doubled],
         seed_phase[doubled], seed_previous[doubled],
         noise='act', sigma=sigma,
-        noise_seed=probe_seed, probe_batch=probe_n)
+        noise_seed=probe_seed, probe_batch=probe_n, queue=doubled_queue)
     g_both = stack_action_grads([g.detach() for g in g_both])
     return estimate_rho(g_both[:probe_n], g_both[probe_n:])
 
 
-def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
+def improve_with_cap(learner, state, context, phase, previous, is_weight=None, *, queue=()):
     cfg = learner.cfg
     learner.actor.train()
     learner.dynamics.train()
@@ -321,7 +320,7 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
 
     # Start-state critic value for ρ-table row indexing.
     with torch.no_grad():
-        world_goal0, _ = goals_from_reference(
+        world_goal0, _ = learner.goal_features(
             learner.reference, phase, aux[..., :3], aux[..., 3:7],
             cfg.goal_frames, cfg.goal_stride)
         start_values = learner.critic(
@@ -331,6 +330,7 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
     seed_context = context
     seed_phase = phase
     seed_previous = previous
+    seed_queue = queue
 
     # Paired starts: every row gets probe noise drawn from a seed keyed on the
     # row's *start* and on the rollout index, so the repeats of one start see
@@ -345,7 +345,7 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
         paired_seed = paired_base + start_id * repeats + repeat_id
 
     for t in range(cfg.horizon):
-        world_goal, actor_goal = goals_from_reference(
+        world_goal, actor_goal = learner.goal_features(
             learner.reference, phase, aux[..., :3], aux[..., 3:7],
             cfg.goal_frames, cfg.goal_stride)
         history = learner._actor_history(rep, previous)
@@ -370,7 +370,10 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
         noises.append(None if noise is None else noise.detach())
 
         next_aux, next_rep, reward, done, term_values = learner.imagined_step(
-            aux, rep, action, previous, context, phase)
+            aux, rep, action, previous, context, phase, *queue)
+        if queue:
+            # Keep the graph through delayed commands issued by the actor.
+            queue = learner.dynamics.enqueue(action, *queue)
         term_total = term_total + term_values.detach().mean(0)
         discount = cfg.gamma ** t * survival
         ret = ret + discount * reward
@@ -380,7 +383,7 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
         phase = torch.minimum(phase + 1, learner.reference.last_frame_of(phase))
         aux, rep, previous = next_aux, next_rep, action
 
-    world_goal, _ = goals_from_reference(
+    world_goal, _ = learner.goal_features(
         learner.reference, phase, aux[..., :3], aux[..., 3:7],
         cfg.goal_frames, cfg.goal_stride)
     learner.critic.requires_grad_(False)
@@ -413,49 +416,7 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
             'Policy/start_value_mean': start_values.mean().detach(),
         }
     else:
-        controller = getattr(learner, 'adaptive_cap', None) if cfg.cap_mode == 'adaptive' else None
-        if controller is not None:
-            # Band statistics come from this update's gradients (as the step
-            # uses them, so IS weighting is included). The agreement does not:
-            # it comes from ``adaptive_repeat`` independent rollouts of a random
-            # subset of starts, taken every ``adaptive_probe_every`` updates for
-            # ~1-3% of a step. Between probes the controller carries its last
-            # measurement forward, so a level change takes a few hundred
-            # updates to act -- the scale at which repeatability really moves.
-            sampler = getattr(learner, 'adaptive_pair', None)
-            record = None
-            if sampler is not None and sampler.due():
-                record = sampler.sample(state, context, phase, seed_previous)
-                if record is not None:
-                    record = record[0]
-            controller.observe(
-                stack_action_grads([is_weight[:, None] * g.detach() for g in grads]),
-                weighted_norms, paired=record)
-            if sampler is not None:
-                sampler.calls += 1
-        if controller is not None:
-            weights, median = controller.weights(weighted_norms)
-            kept = ((weights * weighted_norms).sum()
-                    / weighted_norms.sum().clamp_min(1e-12))
-            controller.record(kept=float(kept))
-        else:
-            weights, median = cap_weights(
-                weighted_norms, cfg, getattr(learner, 'softcap', None))
-        if controller is not None:
-            rho_metrics = {
-                'Policy/adaptive_k': controller.k,
-                'Policy/adaptive_k_target': controller.target(),
-                'Policy/adaptive_k_min': controller.k_min,
-                'Policy/adaptive_k_max': controller.k_max,
-                'Policy/adaptive_beta': controller.beta,
-                'Policy/adaptive_agreement_mean': controller.agreement.detach().mean(),
-                'Policy/adaptive_agreement_min': controller.agreement.detach().min(),
-                'Policy/adaptive_share_top': controller.share.detach()[-1],
-                'Policy/adaptive_measured': float(controller.measured),
-                'Policy/adaptive_kept': float(weights.mul(weighted_norms).sum()
-                                              / weighted_norms.sum().clamp_min(1e-12)),
-            }
-    adaptive_metrics = rho_metrics
+        weights, median = cap_weights(weighted_norms, cfg, getattr(learner, 'softcap', None))
     scale = weights * is_weight
 
     rho_table = getattr(learner, 'rho_table', None)
@@ -529,7 +490,8 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
             probe_n = min(int(cfg.rho_probe_size), batch)
             probe_idx = torch.randperm(batch, device=raw_norms.device)[:probe_n]
             rho = _probe_rho_two_pass(learner, seed_state, seed_context, seed_phase,
-                                      seed_previous, probe_idx, probe_n, grads)
+                                      seed_previous, probe_idx, probe_n, grads,
+                                      seed_queue=seed_queue)
             probe_pack = {
                 'values': start_values[probe_idx].detach(),
                 'norms': raw_norms[probe_idx].detach(),
@@ -614,7 +576,7 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
         'Policy/entropy': entropy_return.detach().mean(),
         'Policy/survival_at_horizon': survival_mean,
         'Loss/value_function': value_loss,
-        'Policy/cap_mode': {'hard': 1.0, 'soft': 2.0, 'adaptive': 3.0}.get(cfg.cap_mode, 0.0),
+        'Policy/cap_mode': 1.0 if cfg.cap_mode == 'hard' else 2.0,
         'Policy/grad_median': median.detach(),
         'Policy/grad_p99': torch.quantile(raw_norms, 0.99).detach(),
         'Policy/grad_p995': torch.quantile(raw_norms, 0.995).detach(),
@@ -626,7 +588,6 @@ def improve_with_cap(learner, state, context, phase, previous, is_weight=None):
         'Policy/raw_grad_median': raw_norms.median().detach(),
     }
     result.update(kf_metrics)
-    result.update(adaptive_metrics)
     result.update(rho_metrics)
     result.update({f'Imagined_Reward/{name}': value / cfg.horizon
                    for name, value in zip(REWARD_NAMES, term_total)})

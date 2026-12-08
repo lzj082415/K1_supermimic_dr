@@ -14,6 +14,8 @@ are the deploy-DR extension so Dynamics/Critic see mass, motor, and delay.
 import torch
 
 CONTEXT_EXTRAS = 3  # mass_scale, motor_scale, delay_steps
+ENCODER_BIAS_SCALE = 0.01
+DELAY_OFFSET, DELAY_SCALE = 4, 2
 
 
 def context_width(joints: int) -> int:
@@ -32,7 +34,7 @@ def normalize_context(context: torch.Tensor) -> torch.Tensor:
     offset[..., 0] = 0.55
     scale[..., 0] = 0.25
     # encoder bias ~±0.01
-    scale[..., 1:1 + joints] = 0.01
+    scale[..., 1:1 + joints] = ENCODER_BIAS_SCALE
     # CoM offset metres
     scale[..., 1 + joints:4 + joints] = 0.05
     # mass scale ~[0.9, 1.1]
@@ -42,6 +44,6 @@ def normalize_context(context: torch.Tensor) -> torch.Tensor:
     offset[..., 5 + joints] = 1.0
     scale[..., 5 + joints] = 0.1
     # delay steps @5 ms: 2–6 (10–30 ms), center 4, scale 2 → O(1)
-    offset[..., 6 + joints] = 4.0
-    scale[..., 6 + joints] = 2.0
+    offset[..., 6 + joints] = DELAY_OFFSET
+    scale[..., 6 + joints] = DELAY_SCALE
     return (context - offset) / scale

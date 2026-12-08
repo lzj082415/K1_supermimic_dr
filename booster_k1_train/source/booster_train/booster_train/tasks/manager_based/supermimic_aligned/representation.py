@@ -100,15 +100,26 @@ def integrate(aux, rep, prediction, dt, coeff):
     return next_aux, next_rep
 
 
-def goal_pair(joint_pos, joint_vel, root_pos, root_quat, target_pos, target_quat):
-    """Actor goal drops the relative position. Both goals are frame-major."""
-    content = torch.cat((joint_pos, joint_vel), -1).flatten(1)
+def goal_pair(joint_pos, joint_vel, root_pos, root_quat, target_pos, target_quat, mask=None):
+    """Actor goal drops the relative position. Both goals are frame-major.
+
+    ``mask`` (frames) is for windows whose indices clamp at a clip end and so
+    repeat a frame; the average then counts each frame once, which keeps the
+    flattened goal identical to the unmasked one built from distinct frames.
+    """
+    content = torch.cat((joint_pos, joint_vel), -1)
     inverse = conjugate(unit(root_quat))[:, None]
-    relative_pos = rotate(inverse, target_pos - root_pos[:, None]).flatten(1)
-    relative_ori = rotation6(multiply(inverse, unit(target_quat))).flatten(1)
+    relative_pos = rotate(inverse, target_pos - root_pos[:, None])
+    relative_ori = rotation6(multiply(inverse, unit(target_quat)))
+    if mask is not None:
+        weight = mask.to(content.dtype)[..., None]
+        count = weight.sum(-2).clamp_min(1.0)
+        content = (content * weight).sum(-2) / count
+        relative_pos = (relative_pos * weight).sum(-2) / count
+        relative_ori = (relative_ori * weight).sum(-2) / count
     world_goal = torch.cat((content, relative_pos, relative_ori), -1)
     actor_goal = torch.cat((content, relative_ori), -1)
-    return world_goal, actor_goal
+    return world_goal.flatten(1), actor_goal.flatten(1)
 
 
 def goals_from_reference(reference, phase, root_pos, root_quat, frames=10, stride=5):
@@ -119,6 +130,18 @@ def goals_from_reference(reference, phase, root_pos, root_quat, frames=10, strid
     anchor = reference.root
     return goal_pair(reference.q[ids], reference.dq[ids], root_pos, root_quat,
                      reference.p[ids, anchor], reference.r[ids, anchor])
+
+
+def archived_goals_from_reference(reference, phase, root_pos, root_quat, frames=10, stride=5):
+    """Block-major goals used by the deployed K1 DR checkpoint."""
+    phase = phase.long()
+    offsets = torch.arange(frames, device=phase.device) * stride
+    ids = torch.minimum(phase[:, None] + offsets, reference.last_frame_of(phase)[:, None])
+    inv = conjugate(unit(root_quat))[:, None]
+    content = torch.cat((reference.q[ids], reference.dq[ids]), -1).flatten(1)
+    relative_pos = rotate(inv, reference.p[ids, reference.root] - root_pos[:, None]).flatten(1)
+    relative_ori = rotation6(multiply(inv, unit(reference.r[ids, reference.root]))).flatten(1)
+    return torch.cat((content, relative_pos, relative_ori), -1), torch.cat((content, relative_ori), -1)
 
 
 def reference_bodies(reference, phase):

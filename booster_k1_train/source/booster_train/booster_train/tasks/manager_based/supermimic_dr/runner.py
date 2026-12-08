@@ -43,14 +43,17 @@ class DrRunner(AlignedRunner):
         learner._actor_history = learner_history
         original_improve = learner.improve
 
-        def improve(state, context, phase, previous, is_weight=None):
-            learner._obs_context = context
+        def improve(state, context, phase, previous, is_weight=None, **kwargs):
+            learner._obs_context = runner._imagined_context(context)
             try:
-                return original_improve(state, context, phase, previous, is_weight=is_weight)
+                return original_improve(state, context, phase, previous, is_weight=is_weight, **kwargs)
             finally:
                 learner._obs_context = None
 
         learner.improve = improve
+
+    def _imagined_context(self, context):
+        return context
 
     def _actor_history(self, state, previous):
         context = self.env._sm_context

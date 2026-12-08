@@ -8,6 +8,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 ISAACLAB_PATH="${ISAACLAB_PATH:-/workspace/isaaclab}"
 BOOSTER_ASSETS_SRC="${BOOSTER_ASSETS_SRC:-${REPO_ROOT}/booster_assets/src}"
+if [ ! -d "${BOOSTER_ASSETS_SRC}" ]; then
+    # assets are a sibling of booster_k1_train in this checkout layout
+    BOOSTER_ASSETS_SRC="$(cd "${REPO_ROOT}/.." && pwd)/booster_assets/src"
+fi
 BOOSTER_TRAIN_SRC="${BOOSTER_TRAIN_SRC:-${REPO_ROOT}/booster_k1_train/source/booster_train}"
 
 export ISAACLAB_PATH

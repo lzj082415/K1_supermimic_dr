@@ -42,18 +42,30 @@ set -euo pipefail
 # 2048 x 64 is the largest batch that comfortably fits 48 GB.  4096 x 64 is
 # known to run out of memory; drop to 1024 if the box turns out to be smaller.
 BATCH=${BATCH:-2048}
+SEED=${SEED:-42}
+# Reset-DR foot friction (seed-42 default was 0.5 0.8).
+FRICTION=${FRICTION:-0.5 0.8}
+FRICTION_TAG=${FRICTION_TAG:-$(echo $FRICTION | tr ' ' '-')}
 
-OUT_ROOT=${OUT_ROOT:-/root/gpufree-share/k1_dr_fourgroup}
-# Checkpoints are written a lot more often than metrics (every 1000 steps) and
-# the JuiceFS share is a network mount, so keep the live directory on local disk
-# and copy results over at the end.  Set OUT_ROOT to a local path to do this.
-LOCAL_OUT=${LOCAL_OUT:-/root/k1_runs}
+# Everything now lives on the local data disk (/root/gpufree-data), so there is
+# no network mount to avoid: OUT_ROOT and LOCAL_OUT are the same directory.
+OUT_ROOT=${OUT_ROOT:-/root/gpufree-data/runs}
+LOCAL_OUT=${LOCAL_OUT:-/root/gpufree-data/runs}
 STAMP=$(date +%Y%m%d-%H%M%S)
-RUN_NAME=k1_dr_F_horizon64_b${BATCH}_s42_i20000_${STAMP}
+RUN_NAME=k1_dr_F_horizon64_b${BATCH}_mu${FRICTION_TAG}_s${SEED}_i20000_${STAMP}
 OUT=${LOCAL_OUT}/${RUN_NAME}
 REMOTE_OUT=${OUT_ROOT}/${RUN_NAME}
 # train.py creates $OUT itself with exist_ok=False, so only the parent is made.
 mkdir -p "$LOCAL_OUT"
+
+# Share the compiler cache with the A-E launcher so the second group onward does
+# not pay the full torch.compile warmup again.
+export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-${LOCAL_OUT}/.inductor_cache}"
+export TORCHINDUCTOR_MAX_AUTOTUNE="${TORCHINDUCTOR_MAX_AUTOTUNE:-0}"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export ISAAC_CACHE="${ISAAC_CACHE:-/root/gpufree-data/.isaac_cache}"
+export OV_CACHE_DIR="${OV_CACHE_DIR:-${ISAAC_CACHE}/ov}"
+mkdir -p "$TORCHINDUCTOR_CACHE_DIR" "$ISAAC_CACHE" "$OV_CACHE_DIR"
 
 # --- Isaac Sim environment ------------------------------------------------
 # Isaac Sim lives at /isaac-sim (a downloaded Kit package), while the Python
@@ -93,8 +105,8 @@ MOTION_DIR=/root/gpufree-data/k1/datasets/k1_cmu_lafan1_accad_50hz_union
 # The package lives under source/booster_train and is not pip-installed, so the
 # module search path has to be exported or `-m booster_train...` fails.
 # booster_assets is a sibling checkout and is imported by the legacy env cfg.
-SRC_DIR=${SRC_DIR:-/root/K1_supermimic_dr/booster_k1_train/source/booster_train}
-ASSETS_SRC=${ASSETS_SRC:-/root/K1_supermimic_dr/booster_assets/src}
+SRC_DIR=${SRC_DIR:-/root/gpufree-data/K1_supermimic_dr/booster_k1_train/source/booster_train}
+ASSETS_SRC=${ASSETS_SRC:-/root/gpufree-data/K1_supermimic_dr/booster_assets/src}
 export PYTHONPATH="${ASSETS_SRC}:${SRC_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
 # Fail fast with a clear message rather than halfway through Kit startup.
@@ -120,10 +132,11 @@ if [[ "${SMOKE:-0}" == "1" ]]; then
     --num_envs 256 \
     --iterations 20 \
     --save_interval 10 \
-    --seed 42 \
+    --seed "$SEED" \
     --output "${SMOKE_OUT}" \
     --motion_dir "$MOTION_DIR" \
     --actuator_delay_steps 2 6 \
+    --friction_range $FRICTION \
     --horizon 64 \
     --policy_batch_size 64 \
     --cap_mode hard \
@@ -142,10 +155,11 @@ set +e
   --num_envs 4096 \
   --iterations 20000 \
   --save_interval 1000 \
-  --seed 42 \
+  --seed "$SEED" \
   --output "$OUT" \
   --motion_dir "$MOTION_DIR" \
   --actuator_delay_steps 2 6 \
+  --friction_range $FRICTION \
   --horizon 64 \
   --policy_batch_size "$BATCH" \
   --cap_mode hard \
@@ -156,9 +170,8 @@ set +e
   --compile_mode default
 
 status=$?
-# Copy the finished run onto the share so it sits next to A-D.  Best effort:
-# a failed copy must not mask a training failure.
-if [[ -d "$OUT" ]]; then
+# OUT_ROOT is a local directory now, so only copy when the two differ.
+if [[ -d "$OUT" && "$(readlink -f "$OUT")" != "$(readlink -f "$REMOTE_OUT")" ]]; then
   echo "[F] copying results -> ${REMOTE_OUT}"
   mkdir -p "$REMOTE_OUT"
   cp -a "${OUT}/." "${REMOTE_OUT}/" 2>/dev/null || echo "[F] WARNING: result copy failed" >&2

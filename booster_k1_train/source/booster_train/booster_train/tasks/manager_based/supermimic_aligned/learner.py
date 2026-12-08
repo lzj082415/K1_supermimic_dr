@@ -32,6 +32,8 @@ def _step(optimizer, loss, params, max_norm, clip_value=0.):
 
 
 class Learner(nn.Module):
+    goal_features = staticmethod(goals_from_reference)
+
     def __init__(self, dynamics, actor, critic, reference, kinematics, soft_limits, cfg, device,
                  default_q=None):
         super().__init__()
@@ -70,26 +72,6 @@ class Learner(nn.Module):
             self.softcap = {'x0': float(curve['x0']), 'alpha': float(curve['alpha'])}
         if cfg.cap_mode == 'soft' and self.softcap is None:
             raise ValueError('cap_mode=soft requires a readable softcap_json')
-        self.adaptive_cap = None
-        if cfg.cap_mode == 'adaptive':
-            # P1: the cap constant is re-estimated every update from the same
-            # gradients, instead of fitted once offline. See adaptive_cap.py.
-            from .adaptive_cap import AdaptiveCap
-            self.adaptive_cap = AdaptiveCap(
-                beta=cfg.adaptive_beta, bands=cfg.adaptive_bands,
-                ema=cfg.adaptive_ema, warmup=cfg.adaptive_warmup,
-                k_min=cfg.adaptive_k_min, k_max=cfg.adaptive_k_max,
-                gain=cfg.adaptive_gain, decay=cfg.adaptive_decay, device=device)
-            self.adaptive_cap.every = int(cfg.adaptive_probe_every)
-            self.adaptive_cap.repeat = int(cfg.adaptive_repeat)
-            # Repeated independent rollouts of the same starts: the one extra
-            # cost of the controller (~1-2% of a step) and the only
-            # measurement it consumes.
-            from .adaptive_cap import StartBatch
-            self.adaptive_pair = StartBatch(
-                self, starts=cfg.adaptive_probe_size,
-                repeat=cfg.adaptive_repeat,
-                every=cfg.adaptive_probe_every, seed=cfg.seed)
         self.model_step = self._model_step
         self.imagined_step = self._imagined_step
         if cfg.compile_mode and torch.device(device).type == 'cuda':
@@ -114,15 +96,15 @@ class Learner(nn.Module):
             anchor_index=self.anchor, joint_pos=joints, action=action, prev_action=previous,
             soft_limits=self.soft_limits, cfg=self.reward_cfg)
 
-    def advance(self, aux, rep, action, context):
-        prediction = self.dynamics(rep, action, context)
+    def advance(self, aux, rep, action, context, *queue):
+        prediction = self.dynamics(rep, action, context, *queue)
         return integrate(aux, rep, prediction, self.cfg.dt, self.coeff)
 
-    def _model_step(self, aux, rep, action, context):
-        return self.advance(aux, rep, action, context)
+    def _model_step(self, aux, rep, action, context, *queue):
+        return self.advance(aux, rep, action, context, *queue)
 
-    def _imagined_step(self, aux, rep, action, previous, context, phase):
-        next_aux, next_rep = self.advance(aux, rep, action, context)
+    def _imagined_step(self, aux, rep, action, previous, context, phase, *queue):
+        next_aux, next_rep = self.advance(aux, rep, action, context, *queue)
         # One reference lookup shared by the reward and the termination test.
         # `reward` used to gather the same frames again for itself.
         ref_pos, ref_quat, ref_lin, ref_ang = reference_bodies(self.reference, phase)
@@ -144,14 +126,17 @@ class Learner(nn.Module):
             widths.append(width)
         return torch.stack(terms).sum() / sum(widths)
 
-    def fit_world(self, states, actions, context):
+    def fit_world(self, states, actions, context, *queue):
         self.dynamics.train()
         rep = represent(states)
         aux = aux_state(states)
         current_rep, current_aux = rep[:, 0], aux[:, 0]
         predicted_rep, predicted_aux = [], []
         for index in range(actions.shape[1] - 1):
-            current_aux, current_rep = self.model_step(current_aux, current_rep, actions[:, index], context)
+            action = actions[:, index]
+            current_aux, current_rep = self.model_step(current_aux, current_rep, action, context, *queue)
+            if queue:
+                queue = self.dynamics.enqueue(action, *queue)
             predicted_aux.append(current_aux)
             predicted_rep.append(current_rep)
         loss = self.bryson_loss(torch.stack(predicted_aux, 1), torch.stack(predicted_rep, 1), aux[:, 1:], rep[:, 1:])
@@ -165,16 +150,19 @@ class Learner(nn.Module):
     def _actor_history(self, rep, previous):
         return actor_observation(rep, previous, self.default_q, self.cfg.actor_obs)[:, None]
 
-    def improve(self, state, context, phase, previous, is_weight=None):
+    def improve(self, state, context, phase, previous, is_weight=None, *, queue=()):
         if getattr(self.cfg, 'rho_multi', False):
+            if queue:
+                raise ValueError('Action queue is not implemented for rho_multi')
             return improve_with_rho_cap(self, state, context, phase, previous)
         if self.cfg.cap_mode == 'off':
-            return self._improve_uncapped(state, context, phase, previous, is_weight=is_weight)
-        return improve_with_cap(self, state, context, phase, previous, is_weight=is_weight)
-    def rollout_grads(self, state, context, phase, previous, noise='none', sigma=0.0):
-        return _rollout_grads(self, state, context, phase, previous, noise=noise, sigma=sigma)
+            return self._improve_uncapped(state, context, phase, previous, is_weight=is_weight, queue=queue)
+        return improve_with_cap(self, state, context, phase, previous, is_weight=is_weight, queue=queue)
 
-    def _improve_uncapped(self, state, context, phase, previous, is_weight=None):
+    def rollout_grads(self, state, context, phase, previous, noise='none', sigma=0.0, *, queue=()):
+        return _rollout_grads(self, state, context, phase, previous, noise=noise, sigma=sigma, queue=queue)
+
+    def _improve_uncapped(self, state, context, phase, previous, is_weight=None, *, queue=()):
         cfg = self.cfg
         self.actor.train()
         self.dynamics.train()
@@ -191,7 +179,7 @@ class Learner(nn.Module):
         else:
             is_weight = is_weight.detach().reshape(-1).to(dtype=ret.dtype)
         for t in range(cfg.horizon):
-            world_goal, actor_goal = goals_from_reference(
+            world_goal, actor_goal = self.goal_features(
                 self.reference, phase, aux[..., :3], aux[..., 3:7], cfg.goal_frames, cfg.goal_stride)
             history = self._actor_history(rep, previous)
             if cfg.stochastic_policy:
@@ -199,7 +187,10 @@ class Learner(nn.Module):
             else:
                 action, entropy = self.actor(history, actor_goal), ret.new_zeros(ret.shape)
             next_aux, next_rep, reward, done, term_values = self.imagined_step(
-                aux, rep, action, previous, context, phase)
+                aux, rep, action, previous, context, phase, *queue)
+            if queue:
+                # Keep the graph through delayed commands issued by the actor.
+                queue = self.dynamics.enqueue(action, *queue)
             term_total = term_total + term_values.detach().mean(0)
             discount = cfg.gamma ** t * survival
             ret = ret + discount * reward
@@ -210,7 +201,7 @@ class Learner(nn.Module):
             last = self.reference.last_frame_of(phase)
             phase = torch.minimum(phase + 1, last)
             aux, rep, previous = next_aux, next_rep, action
-        world_goal, _ = goals_from_reference(
+        world_goal, _ = self.goal_features(
             self.reference, phase, aux[..., :3], aux[..., 3:7], cfg.goal_frames, cfg.goal_stride)
         self.critic.requires_grad_(False)
         bootstrap = self.critic(self._critic_features(rep, world_goal, context)).clamp(max=self.value_max)

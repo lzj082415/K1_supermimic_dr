@@ -3,13 +3,15 @@ import torch
 
 
 class Replay:
-    def __init__(self, envs, capacity, device='cpu'):
+    def __init__(self, envs, capacity, device='cpu', start_fields=()):
         self.envs, self.capacity = envs, capacity
         self.device = torch.device(device)
         self.count, self.data = 0, {}
+        self.start_fields = tuple(start_fields)
 
     def append(self, **row):
         required = {'state', 'action', 'prev_action', 'context', 'phase', 'boundary'}
+        required.update(self.start_fields)
         if set(row) != required:
             raise ValueError(f'Replay fields mismatch: {set(row) ^ required}')
         if not self.data:
@@ -48,10 +50,11 @@ class Replay:
         states = self.data['state'][slots, env_ids].to(device)
         actions = self.data['action'][slots, env_ids].to(device)
         context = self.data['context'][slots[:, 0], env].to(device)
-        return states, actions, context
+        start = tuple(self.data[key][slots[:, 0], env].to(device) for key in self.start_fields)
+        return states, actions, context, *start
 
     def sample_seeds(self, batch, device):
         slots, env = self._draw(batch, 1)
         slots = slots[:, 0]
         return {key: self.data[key][slots, env].to(device)
-                for key in ('state', 'context', 'phase', 'prev_action')}
+                for key in ('state', 'context', 'phase', 'prev_action', *self.start_fields)}

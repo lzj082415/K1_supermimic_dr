@@ -29,9 +29,10 @@ NOISE_STD="${NOISE_STD:-0.1}"
 # The cfg carries the block dims (wm_d_model / wm_n_heads / wm_ff_mult /
 # wm_read).  They are read from the WmAttnCfg dataclass, not from argv, so the
 # CLI and the checkpoint format stay byte-compatible with the aligned trainer.
-WM_TAG="${WM_TAG:-d512}"
+WM_TAG="${WM_TAG:-d256g13}"
+WM_ARCH="${WM_ARCH:-joint}"
 STAMP="${STAMP:-$(date +%Y%m%d-%H%M%S)}"
-NAME="k1_wmattn_${WM_TAG}_cap_k10_s${SEED}_i${ITERATIONS}_${STAMP}"
+NAME="k1_wmattn_${WM_ARCH}_${WM_TAG}_cap_k10_s${SEED}_i${ITERATIONS}_${STAMP}"
 OUT="${RUN_ROOT}/${NAME}"
 LOG="${RUN_ROOT}/${NAME}.log"
 

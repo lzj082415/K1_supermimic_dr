@@ -31,6 +31,10 @@ LR="${LR:-2e-4}"
 COMPILE_MODE="${COMPILE_MODE:-default}"
 DEVICE="${DEVICE:-cuda:0}"
 DELAY_STEPS="${DELAY_STEPS:-2 6}"   # x5 ms => 10-30 ms
+# Reset-DR foot friction.  Seed-42 runs used 0.5 0.8; the re-run lowers it to
+# model a more slippery floor, so it is carried in the run name.
+FRICTION="${FRICTION:-0.5 0.8}"
+FRICTION_TAG="${FRICTION_TAG:-$(echo $FRICTION | tr ' ' '-')}"
 
 if ! nvidia-smi -L 2>/dev/null | grep -q 'NVIDIA'; then
     echo "未挂载显卡，不开始训练" >&2
@@ -74,7 +78,7 @@ case "$GROUP" in
 esac
 
 STAMP="${1:-$(date +%Y%m%d-%H%M%S)}"
-NAME="k1_dr_${GROUP}_${LABEL}_s${SEED}_i${ITERATIONS}_${STAMP}"
+NAME="k1_dr_${GROUP}_${LABEL}_mu${FRICTION_TAG}_s${SEED}_i${ITERATIONS}_${STAMP}"
 OUT="${RUN_ROOT}/${NAME}"
 LOG="${RUN_ROOT}/${NAME}.log"
 mkdir -p "$RUN_ROOT"
@@ -88,15 +92,20 @@ echo "组别 ${GROUP} (${LABEL})"
 echo "名称 ${NAME}"
 echo "动作库 ${MOTION_DIR} (${CLIPS} 条)"
 echo "延迟 ${DELAY_STEPS} 步 (x5ms)  batch ${POLICY_BATCH}  K ${RHO_K}  probe ${RHO_PROBE}  E_PROBE ${E_PROBE}"
+echo "摩擦域随机化 ${FRICTION}"
 echo "输出 ${OUT}"
 echo "开始 $(date -Iseconds)"
 
 export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-${RUN_ROOT}/.inductor_cache}"
 export TORCHINDUCTOR_MAX_AUTOTUNE="${TORCHINDUCTOR_MAX_AUTOTUNE:-0}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+# Isaac writes kit caches under $HOME by default; keep them off the network share.
+export ISAAC_CACHE="${ISAAC_CACHE:-/root/gpufree-data/.isaac_cache}"
+export OV_CACHE_DIR="${OV_CACHE_DIR:-${ISAAC_CACHE}/ov}"
+mkdir -p "$ISAAC_CACHE" "$OV_CACHE_DIR"
 # TensorBoard does tiny appends every log step; on the network share each one
 # costs seconds and dominates the step time. Buffer locally, copy at the end.
-export SUPERMIMIC_TB_DIR="${SUPERMIMIC_TB_DIR:-/tmp/supermimic_tb/${NAME}}"
+export SUPERMIMIC_TB_DIR="${SUPERMIMIC_TB_DIR:-${TB_ROOT:-${RUN_ROOT}/.tb}/${NAME}}"
 mkdir -p "$TORCHINDUCTOR_CACHE_DIR" "$SUPERMIMIC_TB_DIR"
 echo "TensorBoard 本地目录 ${SUPERMIMIC_TB_DIR}"
 
@@ -106,6 +115,7 @@ echo "TensorBoard 本地目录 ${SUPERMIMIC_TB_DIR}"
     --num_envs 4096 --seed "$SEED" --iterations "$ITERATIONS" \
     --save_interval "$SAVE_INTERVAL" \
     --actuator_delay_steps $DELAY_STEPS \
+    --friction_range $FRICTION \
     --compile_mode "$COMPILE_MODE" \
     --learning_rate "$LR" \
     --device "$DEVICE" \

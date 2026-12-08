@@ -58,13 +58,13 @@ class AlignedRunner:
         obs_dim = actor_obs_dim(joints, cfg.actor_obs)
         default_q = getattr(env, '_sm_nominal_q', robot.data.default_joint_pos[0]).detach().float()
         self.default_q = default_q.to(self.device)
-        self.dynamics = self._build_dynamics(env, cfg, joints, scale, offset).to(self.device)
+        self.dynamics = self._make_dynamics(joints, context_dim, scale, offset).to(self.device)
         self.actor = Actor(joints, goal_dim, cfg.latent_dim, cfg.actor_hidden, cfg.stochastic_policy,
                            cfg.log_std_min, cfg.log_std_max, cfg.log_std_init, obs_dim).to(self.device)
         self.critic = Critic(rep_dim + world_goal_dim + context_dim, cfg.critic_hidden).to(self.device)
         self.learner = Learner(self.dynamics, self.actor, self.critic, self.reference, self.kinematics,
                                robot.data.soft_joint_pos_limits[0], cfg, self.device, self.default_q).to(self.device)
-        self.replay = Replay(env.num_envs, cfg.replay_steps, cfg.replay_device)
+        self.replay = Replay(env.num_envs, cfg.replay_steps, cfg.replay_device, self.replay_start_fields)
         # TensorBoard event files are appended with tiny writes every log step.
         # On a network filesystem (JuiceFS/NFS) each flush costs seconds, which
         # silently dominates the step time, so write locally and let the archiver
@@ -76,16 +76,6 @@ class AlignedRunner:
         self.metrics_file = open(self.output / 'metrics.jsonl', 'a', buffering=1)
         self.previous_action = torch.zeros(env.num_envs, joints, device=self.device)
         self.recent_return, self.recent_length, self.recent_normalized = (deque(maxlen=100) for _ in range(3))
-        # Supplementary metric only: fixed-horizon normalized return. It never
-        # replaces Train/episode_norm_return, which divides by the steps actually
-        # executed and therefore rewards early termination.
-        self.fixed_horizon = 0 if env.cfg.evaluation else int(getattr(cfg, 'fixed_horizon', 0))
-        self.recent_fixed_horizon = deque(maxlen=200)
-        self._fh_reward = None
-        self._fh_step = 0
-        self._fh_fill = 0
-        self._fh_discount = bool(getattr(cfg, 'fixed_horizon_discount', False))
-        self._fh_step_reward = self._imagined_max_step_reward()
         self.ratio = Ratio(cfg.updates_per_vector_step)
         self.steps = 0
         self.start_draw_table = None
@@ -108,9 +98,20 @@ class AlignedRunner:
                 no_reset_tail=cfg.model_rank_no_reset_tail)
         env.action_manager.get_term('joint_pos').cfg.noise_std = 0.
 
-    def _build_dynamics(self, env, cfg, joints, scale, offset):
-        """World model constructor, overridden by attention variants."""
-        return Dynamics(joints, env._sm_context.shape[-1], cfg.dynamics_hidden, scale, offset)
+    replay_start_fields = ()
+
+    def _make_dynamics(self, joints, context_dim, scale, offset):
+        return Dynamics(joints, context_dim, self.cfg.dynamics_hidden, scale, offset)
+
+    def _start_transition(self):
+        return ()
+
+    def _finish_transition(self, start, action, boundary, context):
+        return {}
+
+    def _improve_replay(self, seeds, is_weight):
+        return self.learner.improve(seeds['state'], seeds['context'], seeds['phase'], seeds['prev_action'],
+                                    is_weight=is_weight)
 
     def _normalize_context(self, context):
         return normalize_context(context)
@@ -168,78 +169,6 @@ class AlignedRunner:
         print(f"[INFO] x0={curve['x0']:.4f} alpha={curve['alpha']:.4f} "
               f"soft_mean_w={curve['soft_mean_w']:.4f} hard_mean_w={curve['hard_mean_w']:.4f}", flush=True)
         return curve
-
-    @torch.no_grad()
-    def calibration_batch(self, size, steps=200):
-        """Start states, context, phase and previous action the way an update sees them.
-
-        The replay needs a few hundred real transitions before it can sample a
-        window, so this steps the environment deterministically first when the
-        buffer is short.  Used by the adaptive-cap probe run.
-        """
-        was_evaluation = bool(self.env.cfg.evaluation)
-        self.env.cfg.evaluation = True
-        try:
-            for _ in range(int(steps)):
-                if self.replay.count >= self.cfg.model_window:
-                    break
-                self.collect()
-        finally:
-            self.env.cfg.evaluation = was_evaluation
-        seeds = self.replay.sample_seeds(int(size), self.device)
-        # sample_seeds draws with replacement over a small buffer; repeats of one
-        # start must be distinct rows or the probe reads agreement 1 by accident.
-        state = seeds['state']
-        # Sort rows, then a row is a keeper when it differs from the row before.
-        order = torch.argsort(state[:, 0])
-        sorted_state = state[order]
-        fresh = torch.ones(state.shape[0], dtype=torch.bool, device=state.device)
-        if state.shape[0] > 1:
-            fresh[1:] = (sorted_state[1:] != sorted_state[:-1]).any(-1)
-        keep = torch.zeros_like(fresh)
-        keep[order[fresh]] = True
-        return (state[keep], seeds['context'][keep],
-                seeds['phase'][keep], seeds['prev_action'][keep])
-
-    @torch.no_grad()
-    def calibrate_adaptive_cap(self, states=256, repeat=3, output=None):
-        """Check the online estimator's identity on this task before training.
-
-        ``noisy_q`` should sit near ``1 / repeat`` when a band is all noise,
-        ``clean_over_averaged`` near 0 (the clean pass removes the execution
-        noise and nothing else), and the two passes should be correlated by the
-        start's signal.  A failure here means the assumption -- execution noise
-        is the only thing that differs between draws -- does not hold on this
-        task, and the controller must not be trusted.
-        """
-        from .adaptive_cap import StartBatch, calibrate_noise_scale
-        state, context, phase, previous = self.calibration_batch(states)
-        report = calibrate_noise_scale(self.learner, state, context, phase, previous,
-                                       starts=state.shape[0], repeat=repeat)
-        sampler = StartBatch(self.learner, starts=state.shape[0], repeat=repeat)
-        record, _ = sampler.sample(state, context, phase, previous)
-        averaged = record['draws'].mean(0)
-        clean = record['clean']
-        q = float(averaged.square().sum() / record['draws'].square().sum((1, 2)).mean())
-        a = (repeat * q - 1.0) / (repeat - 1.0)
-        report.update({
-            'starts': int(state.shape[0]),
-            'repeat': int(repeat),
-            'agreement': float(min(max(a, 0.0), 1.0)),
-            'action_noise_std': float(self.cfg.action_noise_std),
-            'stochastic_policy': bool(self.cfg.stochastic_policy),
-            'clean_vs_noisy_cosine': float(
-                (clean * averaged).sum()
-                / (clean.norm() * averaged.norm()).clamp_min(1e-12)),
-        })
-        report['probe_ok'] = bool(abs(report['clean_over_averaged']) < 0.15)
-        path = Path(output) if output is not None else self.output / 'adaptive_calibration.json'
-        path.write_text(json.dumps(report, indent=2))
-        print(f'[INFO] Adaptive probe calibration -> {path}', flush=True)
-        print(f"[INFO] noisy_q={report['noisy_q']:.4f} expected={report['expected_q']:.4f} "
-              f"clean_over_averaged={report['clean_over_averaged']:.4f} "
-              f"agreement={report['agreement']:.3f} ok={report['probe_ok']}", flush=True)
-        return report
 
     @torch.no_grad()
     def evaluate(self, max_steps=20000):
@@ -304,72 +233,6 @@ class AlignedRunner:
             'per_clip': clips,
         }
 
-    def _imagined_max_step_reward(self):
-        """Largest achievable positive reward of one imagined step.
-
-        ``Learner.max_step_reward`` belongs to the legacy pose reward
-        (joint + root pos + root ori = 0.10 at dt=0.02), but the imagined
-        rollout scores the BeyondMimic dense-body reward, whose positive terms
-        sum to a different value. Using the legacy constant would put a fixed
-        offset on every normalized number, so take it from the same reward the
-        rollout optimizes.
-        """
-        try:
-            from booster_train.tasks.manager_based.supermimic_legacy.rewards import (
-                tracking_reward_terms,
-            )
-            zeros = torch.zeros(1, 22, device=self.device)
-            identity = torch.tensor([[1., 0., 0., 0.]], device=self.device)
-            terms = tracking_reward_terms(
-                robot_root_pos=zeros[:, :3], robot_root_quat=identity,
-                robot_joint_pos=zeros, ref_root_pos=zeros[:, :3],
-                ref_root_quat=identity, ref_joint_pos=zeros,
-                action=zeros, prev_action=zeros,
-                soft_limits=torch.stack((-10 * torch.ones(22, device=self.device),
-                                         10 * torch.ones(22, device=self.device)), -1),
-                cfg=self.learner.reward_cfg)
-            return float(sum(v for v in terms.values() if v > 0))
-        except Exception:
-            return float(self.learner.max_step_reward)
-
-    @torch.no_grad()
-    def _fixed_horizon_tail(self, all_reward, phase):
-        """Windowed discounted return over the last ``H`` steps, per environment.
-
-        Supplementary metric. It exists because ``episode_norm_return`` divides
-        by the steps actually executed, so a policy that falls early keeps only
-        its good opening frames and is *rewarded* for terminating. Here every
-        window is exactly ``H`` steps long: a fall inside the window zeroes the
-        rest of it instead of shortening the denominator.
-        """
-        horizon = self.fixed_horizon
-        n = all_reward.shape[0]
-        if self._fh_reward is None or self._fh_reward.shape != (horizon, n):
-            self._fh_reward = all_reward.new_zeros((horizon, n))
-            self._fh_step = 0
-            self._fh_fill = 0
-        self._fh_reward[self._fh_step] = all_reward
-        self._fh_step = (self._fh_step + 1) % horizon
-        self._fh_fill = min(self._fh_fill + 1, horizon)
-        if self._fh_fill < horizon:
-            return None
-        # Written cyclically: slot ``_fh_step`` holds the oldest step, so a plain
-        # roll by that index restores chronological order.
-        ordered = torch.roll(self._fh_reward, -self._fh_step, 0)
-        if self._fh_discount:
-            # Chronological order, newest discounted least: the same convention
-            # score_clips uses, kept only so offline re-scoring can match.
-            power = self.cfg.gamma ** torch.arange(horizon - 1, -1, -1,
-                                                   device=all_reward.device,
-                                                   dtype=all_reward.dtype)
-        else:
-            # Reporting a measurement, not bootstrapping: every step of the
-            # window counts equally. A discount on a past reward would make the
-            # score depend on where the window happens to sit in the episode.
-            power = torch.ones(horizon, device=all_reward.device, dtype=all_reward.dtype)
-        value = (ordered * power[:, None]).sum(0) / (self._fh_step_reward * horizon)
-        return [float(v) for v in value.detach().cpu()]
-
     @torch.no_grad()
     def collect(self):
         env, cfg = self.env, self.cfg
@@ -385,12 +248,14 @@ class AlignedRunner:
             action = self.actor(history, actor_goal)
             if cfg.action_noise_std > 0 and not env.cfg.evaluation:
                 action = action + cfg.action_noise_std * torch.randn_like(action)
+        start = self._start_transition()
         _, reward, done, timeout, extras = env.step(action)
         data = extras['supermimic']
         target, executed = data['next_state'], data['action']
         boundary = done | timeout
         self.replay.append(state=state, action=executed, prev_action=self.previous_action,
-                           context=context, phase=phase, boundary=boundary)
+                           context=context, phase=phase, boundary=boundary,
+                           **self._finish_transition(start, executed, boundary, context))
         returns, lengths = data['completed']
         if len(lengths):
             self.recent_return.extend(returns.detach().cpu().tolist())
@@ -399,16 +264,15 @@ class AlignedRunner:
             self.recent_normalized.extend(normalized.detach().cpu().tolist())
         self._refresh_norms(state, executed, actor_goal, data['prev_action'])
         self.previous_action = torch.where(boundary[:, None], torch.zeros_like(executed), executed)
-        fixed = self._fixed_horizon_tail(reward, phase)
-        if fixed is not None:
-            self.recent_fixed_horizon.extend(fixed)
         self.steps += 1
-        return self._step_metrics(state, target, executed, data['prev_action'], context, phase, reward, done, timeout, data['reward_terms'])
+        return self._step_metrics(state, target, executed, data['prev_action'], context, phase, reward, done,
+                                  timeout, data['reward_terms'], *start)
 
-    def _step_metrics(self, state, target, action, previous, context, phase, reward, done, timeout, logged_terms):
+    def _step_metrics(self, state, target, action, previous, context, phase, reward, done, timeout, logged_terms,
+                      *queue):
         cfg = self.cfg
         aux, rep = aux_state(state), represent(state)
-        next_aux, next_rep = self.learner.advance(aux, rep, action, context)
+        next_aux, next_rep = self.learner.advance(aux, rep, action, context, *queue)
         predicted = full_state(next_aux, next_rep)
         n = (target.shape[-1] - 13) // 2
         joints, joint_vel = slice(7, 7 + n), slice(13 + n, 13 + 2 * n)
@@ -524,8 +388,8 @@ class AlignedRunner:
                 learned = True
                 tick = time.perf_counter()
                 for _batch in range(cfg.model_batches):
-                    states, actions, context = self.replay.sample_window(cfg.model_batch_size, cfg.model_window, self.device)
-                    update_rows.append(self._numbers(self.learner.fit_world(states, actions, context)))
+                    window = self.replay.sample_window(cfg.model_batch_size, cfg.model_window, self.device)
+                    update_rows.append(self._numbers(self.learner.fit_world(*window)))
                 world_time += time.perf_counter() - tick
                 tick = time.perf_counter()
                 for _batch in range(cfg.policy_batches):
@@ -550,9 +414,7 @@ class AlignedRunner:
                         seeds = self.replay.sample_seeds(cfg.policy_batch_size, self.device)
                         is_weight = None
                         quantile = None
-                    metrics = self.learner.improve(
-                        seeds['state'], seeds['context'], seeds['phase'], seeds['prev_action'],
-                        is_weight=is_weight)
+                    metrics = self._improve_replay(seeds, is_weight)
                     if (cfg.start_draw and self.start_draw_table is not None
                             and quantile is not None and '_raw_norms' in metrics):
                         raw = metrics.pop('_raw_norms')
@@ -586,11 +448,6 @@ class AlignedRunner:
                     row['Train/mean_episode_length'] = sum(self.recent_length) / len(self.recent_length)
                     row['Train/mean_episode_seconds'] = row['Train/mean_episode_length'] * cfg.dt
                     row['Train/episode_norm_return'] = sum(self.recent_normalized) / len(self.recent_normalized)
-                if self.recent_fixed_horizon:
-                    values = sorted(self.recent_fixed_horizon)
-                    k = max(1, len(values) // 10)
-                    row['Train/fixed_horizon_return'] = sum(values) / len(values)
-                    row['Train/fixed_horizon_return_worst10'] = sum(values[:k]) / k
                 self._log(row, report)
                 real_rows, update_rows, collect_times = [], [], []
                 world_time_total = policy_time_total = 0.
@@ -635,6 +492,7 @@ class AlignedRunner:
                        critic=self.critic.state_dict(), world_opt=self.learner.world_opt.state_dict(),
                        actor_opt=self.learner.actor_opt.state_dict(), critic_opt=self.learner.critic_opt.state_dict(),
                        updates=self.learner.updates, config=asdict(self.cfg))
+        payload.update(self._checkpoint_metadata())
         if self.rho_table is not None:
             rho_state = self.rho_table.state_dict()
             payload['rho_table'] = rho_state
@@ -642,45 +500,28 @@ class AlignedRunner:
             # rho_state already has key `updates` (table write count); keep learner updates separate.
             side = self.output / f'rho_table_{self.steps}.pt'
             torch.save(dict(steps=self.steps, learner_updates=self.learner.updates, **rho_state), side)
-        controller = getattr(self.learner, 'adaptive_cap', None)
-        if controller is not None:
-            # Band agreement, norm shares and the EMA are training state: a
-            # resume without them restarts the controller from "everything
-            # repeats" and re-caps for the first ~20 updates.
-            payload['adaptive_cap'] = controller.state_dict()
         torch.save(payload, path)
         print(f'[INFO] Saved {path}', flush=True)
 
-    def load_scorer(self, path):
-        """Load only the networks a rollout needs (actor, critic, world model).
+    def _checkpoint_metadata(self):
+        return {}
 
-        Evaluation and the adaptive-cap probe re-roll the model, so they need
-        the weights but no optimizers and no controller state.  This keeps an
-        eval run from depending on which optimizer entries a checkpoint has.
-        """
-        data = torch.load(path, map_location=self.device, weights_only=False)
+    def _restore_world(self, data):
         self.dynamics.load_state_dict(data['dynamics'])
-        self.actor.load_state_dict(data['actor'])
-        self.critic.load_state_dict(data['critic'])
-        self.steps = int(data.get('steps', 0))
-        self.learner.updates = int(data.get('updates', 0))
+        self.learner.world_opt.load_state_dict(data['world_opt'])
 
     def load(self, path):
         """Resume weights, optimizers, and step counter from a checkpoint."""
         data = torch.load(path, map_location=self.device, weights_only=False)
-        self.load_scorer(path)
-        self.learner.world_opt.load_state_dict(data['world_opt'])
+        self._restore_world(data)
+        self.actor.load_state_dict(data['actor'])
+        self.critic.load_state_dict(data['critic'])
         self.learner.actor_opt.load_state_dict(data['actor_opt'])
         self.learner.critic_opt.load_state_dict(data['critic_opt'])
         self.steps = int(data['steps'])
         self.learner.updates = int(data.get('updates', 0))
         if self.rho_table is not None and data.get('rho_table') is not None:
             self.rho_table.load_state_dict(data['rho_table'])
-        controller = getattr(self.learner, 'adaptive_cap', None)
-        if controller is not None and data.get('adaptive_cap') is not None:
-            controller.load_state_dict(data['adaptive_cap'])
-            print(f"[INFO] Restored adaptive cap at update {controller.updates} k={controller.k:.2f}",
-                  flush=True)
         # Keep the official update-ratio phase continuous across the resume.
         self.ratio.previous = float(self.steps)
         print(f'[INFO] Resumed {path} at step {self.steps} updates {self.learner.updates}', flush=True)
