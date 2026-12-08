@@ -3,6 +3,7 @@
 import importlib
 from dataclasses import asdict
 import json
+import math
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -202,13 +203,18 @@ class OnlineQueueTests(unittest.TestCase):
         self.assertFalse(torch.equal(initial_actor, actor.mean_head.weight))
         self.assertEqual(learner.updates, 2)
 
-    def _tiny_queue_setup(self, cap_mode='off', cap_k=10.0, horizon=4):
+    def _tiny_queue_setup(self, cap_mode='off', cap_k=10.0, horizon=4,
+                          stochastic=False, init_std=0.15):
         cfg = self.src('supermimic_dr.config').DrCfg(
             online_world='queue', cap_mode=cap_mode, cap_k=cap_k, horizon=horizon)
         cfg.smoke()
         cfg.horizon = horizon
         cfg.cap_mode = cap_mode
         cfg.cap_k = cap_k
+        if stochastic:
+            cfg.stochastic_policy = True
+            cfg.action_noise_std = 0.0
+            cfg.log_std_init = math.log(init_std)
         cfg.validate()
         mod = self.src('supermimic_aligned.models')
         goals = self.src('supermimic_aligned.representation').archived_goals_from_reference
@@ -230,7 +236,10 @@ class OnlineQueueTests(unittest.TestCase):
 
         torch.manual_seed(123)
         dyn = queue_type(n, c, cfg.dynamics_hidden, torch.full((n,), 0.3), torch.zeros(n), 4)
-        actor = mod.Actor(n, cfg.goal_frames * (2*n+6), cfg.latent_dim, cfg.actor_hidden)
+        actor = mod.Actor(n, cfg.goal_frames * (2*n+6), cfg.latent_dim, cfg.actor_hidden,
+                          stochastic=cfg.stochastic_policy,
+                          log_std_min=cfg.log_std_min, log_std_max=cfg.log_std_max,
+                          log_std_init=cfg.log_std_init)
         critic = mod.Critic(rep + cfg.goal_frames * (2*n+9) + c, cfg.critic_hidden)
         learner = learner_type(dyn, actor, critic, reference, kinematics,
                                torch.tensor([[-2., 2.]] * n), cfg, torch.device('cpu'))
@@ -368,6 +377,94 @@ class OnlineQueueTests(unittest.TestCase):
             self.assertEqual(pair['meta']['world_initialization']['mode'], 'online_scratch')
             self.assertEqual(pair['comparison']['archive_step'], 0)
             self.assertEqual(pair['comparison']['final_step'], 32000)
+
+    def test_gaussian_init_std_015_with_queue_and_hard_cap(self):
+        dr_cfg = self.src('supermimic_dr.config').DrCfg
+        deployed = Path('/root/gpufree-data/'
+                        'k1_cmu_lafan_accad_proprio_dr_push_delay20_40_vanilla_s42_i32000_20261125-214548/'
+                        'agent.json')
+        base = json.loads(deployed.read_text()) if deployed.is_file() else asdict(dr_cfg())
+        cfg = dr_cfg(**base)
+        cfg.online_world = 'queue'
+        cfg.cap_mode = 'hard'
+        cfg.cap_k = 10.0
+        cfg.compile_mode = 'default'
+        cfg.stochastic_policy = True
+        cfg.action_noise_std = 0.0
+        cfg.log_std_init = math.log(0.15)
+        cfg.validate()
+
+        learner, batch = self._tiny_queue_setup(cap_mode='hard', cap_k=10.0, horizon=4,
+                                                stochastic=True, init_std=0.15)
+        state, context, phase, prev, history, count = batch
+        n = prev.shape[-1]
+        dummy_hist = torch.zeros(2, 1, 6 + 3 * n)
+        dummy_goal = torch.zeros(2, learner.cfg.goal_frames * (2 * n + 6))
+        _, init_log_std = learner.actor.distribution(dummy_hist, dummy_goal)
+        torch.testing.assert_close(init_log_std.exp(), torch.full_like(init_log_std, 0.15), atol=1e-6, rtol=0)
+
+        mean_before = learner.actor.mean_head.weight.clone()
+        std_before = learner.actor.log_std_head.bias.clone()
+        metrics = learner.improve(state, context, phase, prev, queue=(history, count))
+        self.assertTrue(all(torch.isfinite(torch.as_tensor(v)).all().item() for v in metrics.values()))
+        self.assertNotEqual(float(metrics['Policy/entropy']), 0.0)
+        self.assertFalse(torch.equal(mean_before, learner.actor.mean_head.weight))
+        self.assertFalse(torch.equal(std_before, learner.actor.log_std_head.bias))
+
+    def test_paired_eval_supports_four_way_with_gaussian_c_arm(self):
+        from finetune import build_actor
+        mod = self.src('supermimic_aligned.models')
+        config = asdict(self.src('supermimic_dr.config').DrCfg())
+        config['actor_hidden'] = [16, 16]
+        config['goal_frames'] = 2
+        config['latent_dim'] = 8
+        joints = 3
+        goal_dim = config['goal_frames'] * (2 * joints + 6)
+        det_actor = mod.Actor(joints, goal_dim, config['latent_dim'], config['actor_hidden'], stochastic=False)
+        gauss_actor = mod.Actor(joints, goal_dim, config['latent_dim'], config['actor_hidden'],
+                                stochastic=True, log_std_init=math.log(0.15))
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive, motions, data = (root / sub for sub in ('archive', 'motion', 'cohort'))
+            for path in (archive, motions, data):
+                path.mkdir()
+            (archive / 'agent.json').write_text(json.dumps(config))
+            origin = archive / 'model_final.pt'
+            torch.save(dict(steps=32000, actor=det_actor.state_dict()), origin)
+            digest = sha256(origin)
+            torch.save(dict(meta=dict(schema=SCHEMA, checkpoint_sha256=digest, motion_dir=str(motions)),
+                            rows={}), data / 'transitions.pt')
+            args = SimpleNamespace(archive=archive, motion_dir=motions, data_dir=data,
+                                   vanilla_checkpoint=root / 'expA.pt',
+                                   queue_checkpoint=root / 'expB.pt',
+                                   gauss_checkpoint=root / 'expC.pt')
+
+            def scratch_ckpt(path, mode, actor_state, **overrides):
+                cfg_dict = {**config, 'online_world': mode, 'cap_mode': 'hard', 'cap_k': 10.0, **overrides}
+                torch.save(dict(steps=32000, actor=actor_state, config=cfg_dict,
+                                online_study=dict(world=mode, archive=None, archive_sha256=None,
+                                                  archive_step=0, world_optimizer_init='scratch')), path)
+
+            scratch_ckpt(args.vanilla_checkpoint, 'vanilla', det_actor.state_dict())
+            scratch_ckpt(args.queue_checkpoint, 'queue', det_actor.state_dict())
+            # Reject deterministic C arm.
+            scratch_ckpt(args.gauss_checkpoint, 'queue', det_actor.state_dict(), stochastic_policy=False)
+            with self.assertRaisesRegex(ValueError, 'stochastic_policy=True'):
+                load_online_pair(args)
+
+            # Accept Gaussian C arm with init std 0.15 and verify build_actor loads strictly.
+            scratch_ckpt(args.gauss_checkpoint, 'queue', gauss_actor.state_dict(),
+                         stochastic_policy=True, action_noise_std=0.0, log_std_init=math.log(0.15))
+            pair, _, _ = load_online_pair(args)
+            self.assertEqual(list(pair['actors'].keys()), ['A_vanilla', 'B_queue', 'C_queue_gauss'])
+            loaded_c = build_actor(pair['actor_configs']['C_queue_gauss'], joints,
+                                   pair['actors']['C_queue_gauss'], torch.device('cpu'))
+            self.assertTrue(loaded_c.stochastic)
+            obs = torch.randn(4, 1, 6 + 3 * joints)
+            goal = torch.randn(4, goal_dim)
+            # Evaluation calls forward(), which returns the deterministic Gaussian mean.
+            torch.testing.assert_close(loaded_c(obs, goal), loaded_c.distribution(obs, goal)[0], atol=0, rtol=0)
 
 
 if __name__ == '__main__':

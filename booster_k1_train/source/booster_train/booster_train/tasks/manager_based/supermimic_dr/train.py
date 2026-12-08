@@ -3,6 +3,7 @@ import argparse
 from dataclasses import asdict
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import signal
 
@@ -75,6 +76,11 @@ def main():
     parser.add_argument('--stochastic_policy', action='store_true', default=None)
     parser.add_argument('--deterministic_policy', dest='stochastic_policy', action='store_false')
     parser.add_argument('--action_noise_std', type=float)
+    parser.add_argument('--init_action_std', type=float,
+                        help='Initial diagonal Gaussian std; enables stochastic_policy=True, '
+                             'sets action_noise_std=0.0 and log_std_init=ln(std).')
+    parser.add_argument('--log_std_max', type=float,
+                        help='Upper clamp for the actor log-std head.')
     parser.add_argument('--checkpoint', type=Path,
                         help='Resume dynamics/actor/critic/optimizers and step counter from this .pt')
     parser.add_argument('--extra_iterations', type=int,
@@ -138,13 +144,20 @@ def main():
                     'cap_k', 'rho_probe_size', 'rho_probe_interval', 'rho_multi',
                     'rho_multi_k', 'rho_multi_sigma', 'rho_multi_floor',
                     'rho_probe_weighted', 'rho_repeats', 'horizon',
-                    'stochastic_policy', 'action_noise_std', 'rho_table',
+                    'stochastic_policy', 'action_noise_std', 'log_std_max', 'rho_table',
                     'rho_no_value', 'rho_mode'):
             value = getattr(args, key)
             if value is not None:
                 if key == 'compile_mode' and value == 'none':
                     value = None
                 setattr(cfg, key, value)
+        if args.init_action_std is not None:
+            if args.init_action_std <= 0:
+                raise ValueError('init_action_std must be positive')
+            # Gaussian policy: sample from N(mean, std^2) with no second execution noise.
+            cfg.stochastic_policy = True
+            cfg.action_noise_std = 0.0
+            cfg.log_std_init = math.log(args.init_action_std)
         checkpoint = args.checkpoint.resolve() if args.checkpoint is not None else None
         if checkpoint is not None and not checkpoint.is_file():
             raise FileNotFoundError(f'checkpoint not found: {checkpoint}')
@@ -202,7 +215,10 @@ def main():
             torch.manual_seed(cfg.seed)
         (output / 'agent.json').write_text(json.dumps(asdict(cfg), indent=2))
         write_status(state='running', num_envs=cfg.num_envs, iterations=cfg.iterations,
-                     stochastic=cfg.stochastic_policy, updates_per_step=cfg.updates_per_vector_step,
+                     stochastic=cfg.stochastic_policy,
+                     action_noise_std=cfg.action_noise_std,
+                     log_std_init=cfg.log_std_init,
+                     updates_per_step=cfg.updates_per_vector_step,
                      compile_mode=cfg.compile_mode,
                      cap_mode=cfg.cap_mode, cap_k=cfg.cap_k,
                      actuator_delay_steps=list(cfg.actuator_delay_steps),

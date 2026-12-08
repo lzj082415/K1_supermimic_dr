@@ -198,7 +198,18 @@ class HorizonLearner:
 def build_actor(cfg, joints, state, device):
     from booster_train.tasks.manager_based.supermimic_aligned.models import Actor
 
-    actor = Actor(joints, cfg['goal_frames'] * (2*joints + 6), cfg['latent_dim'], cfg['actor_hidden'])
+    # Build deterministic or Gaussian Actor according to the checkpoint config;
+    # Actor.forward() always returns the deterministic mean for deployment/eval.
+    actor = Actor(
+        joints,
+        cfg['goal_frames'] * (2 * joints + 6),
+        cfg['latent_dim'],
+        cfg['actor_hidden'],
+        stochastic=bool(cfg.get('stochastic_policy', False)),
+        log_std_min=float(cfg.get('log_std_min', -5.0)),
+        log_std_max=float(cfg.get('log_std_max', -1.0)),
+        log_std_init=float(cfg.get('log_std_init', -2.302585092994046)),
+    )
     actor.load_state_dict(state, strict=True)
     return actor.to(device).eval()  # Keep the archived normalizers fixed.
 

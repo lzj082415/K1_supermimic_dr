@@ -202,8 +202,11 @@ def evaluate(args, pair, archive):
         clips, trim, kicks, candidates, excluded = select_cohort(obs, data_dir, meta, args)
         print(f'Cohort: {len(clips)} clips from {candidates} candidates, '
               f'{int((trim > 0).sum())} with invalid prefixes trimmed', flush=True)
-        actors = {name: build_actor(cfg, obs.joints, weights, env.device).requires_grad_(False)
+        actor_configs = pair.get('actor_configs', {})
+        actors = {name: build_actor(actor_configs.get(name, cfg), obs.joints, weights, env.device).requires_grad_(False)
                   for name, weights in {BASELINE: archive['actor'], **pair['actors']}.items()}
+        arm_names = list(actors.keys())
+        pair_order = [(arm_names[i], arm_names[j]) for i in range(len(arm_names)) for j in range(i + 1, len(arm_names))]
         all_results, summary = {}, {}
         start = None
         for profile in ('clean', 'push'):
@@ -216,7 +219,7 @@ def evaluate(args, pair, archive):
             summary[profile] = dict(
                 arms={name: summarize(results, common, env.step_dt) for name, results in runs.items()},
                 paired={f'{a}_to_{b}': paired_comparison(runs[a], runs[b], common, args.seed)
-                        for a, b in ((BASELINE, 'A_vanilla'), (BASELINE, 'B_queue'), ('A_vanilla', 'B_queue'))})
+                        for a, b in pair_order})
             all_results[profile] = runs
         names = [obs.ref.clip_names[i] for i in clips.tolist()]
         save(args.output / 'trials.pt', dict(clips=names, starts=clips.cpu(), kicks_m_s=kicks.cpu(),
@@ -243,13 +246,24 @@ def evaluate(args, pair, archive):
 
 
 def load_online_pair(args):
-    """Convert two matched online runs to the evaluator's actor-only inputs."""
+    """Convert matched online runs (A/B, and optional Gaussian C) to evaluator inputs."""
     archive_path = args.archive.resolve() / 'model_final.pt'
     config = json.loads((archive_path.parent / 'agent.json').read_text())
     digest = sha256(archive_path)
-    paths = {'A_vanilla': args.vanilla_checkpoint.resolve(), 'B_queue': args.queue_checkpoint.resolve()}
-    actors, schedules, sources, steps = {}, {}, {}, {}
-    for (arm, path), mode in zip(paths.items(), ('vanilla', 'queue')):
+    specs = [
+        ('A_vanilla', args.vanilla_checkpoint.resolve(), 'vanilla', False),
+        ('B_queue', args.queue_checkpoint.resolve(), 'queue', False),
+    ]
+    gauss_ckpt = getattr(args, 'gauss_checkpoint', None)
+    if gauss_ckpt is not None:
+        specs.append(('C_queue_gauss', gauss_ckpt.resolve(), 'queue', True))
+    actors, actor_configs, schedules, sources, steps, paths = {}, {}, {}, {}, {}, {}
+    shared_keys = ('dt', 'decimation', 'actuator_delay_steps', 'push_speed_range', 'push_interval_s',
+                   'friction_range', 'mass_scale_range', 'motor_scale_range', 'com_scale',
+                   'actor_obs', 'history_length', 'goal_frames', 'goal_stride', 'latent_dim', 'actor_hidden')
+    policy_dist_keys = ('stochastic_policy', 'action_noise_std', 'entropy_alpha',
+                        'log_std_min', 'log_std_max', 'log_std_init')
+    for arm, path, mode, expect_stochastic in specs:
         run = torch.load(path, weights_only=True, mmap=True, map_location='cpu')
         provenance = run.get('online_study', {})
         if provenance.get('world') != mode:
@@ -259,15 +273,25 @@ def load_online_pair(args):
         planned = dict(run['config'])
         if planned.pop('online_world') != mode:
             raise ValueError(f'{path} disagrees with its recorded world-model mode')
-        for key in ('dt', 'decimation', 'actuator_delay_steps', 'push_speed_range', 'push_interval_s',
-                    'friction_range', 'mass_scale_range', 'motor_scale_range', 'com_scale',
-                    'actor_obs', 'stochastic_policy', 'history_length', 'goal_frames',
-                    'goal_stride', 'latent_dim', 'actor_hidden'):
+        for key in shared_keys:
             if json.dumps(planned[key]) != json.dumps(config[key]):
                 raise ValueError(f'{path} differs from the original {key} used for PhysX evaluation')
-        actors[arm], schedules[arm], sources[arm], steps[arm] = run['actor'], planned, provenance, run['steps']
+        if expect_stochastic:
+            if not planned.get('stochastic_policy', False):
+                raise ValueError(f'{path} must use stochastic_policy=True for the Gaussian C arm')
+        else:
+            if json.dumps(planned['stochastic_policy']) != json.dumps(config['stochastic_policy']):
+                raise ValueError(f'{path} differs from the original stochastic_policy used for PhysX evaluation')
+        actors[arm], actor_configs[arm] = run['actor'], dict(planned)
+        schedules[arm], sources[arm], steps[arm], paths[arm] = planned, provenance, run['steps'], path
     if len(set(steps.values())) != 1 or schedules['A_vanilla'] != schedules['B_queue']:
         raise ValueError('Compare online checkpoints trained with the same configuration and step budget')
+    if 'C_queue_gauss' in schedules:
+        # C differs from B solely in the stochastic Gaussian policy parameters.
+        b_core = {k: v for k, v in schedules['B_queue'].items() if k not in policy_dist_keys}
+        c_core = {k: v for k, v in schedules['C_queue_gauss'].items() if k not in policy_dist_keys}
+        if b_core != c_core:
+            raise ValueError('Gaussian C checkpoint must match B_queue on all non-policy-distribution settings')
     archive = torch.load(archive_path, weights_only=True, mmap=True, map_location='cpu')
     step = steps['A_vanilla']
     archive_hashes = {p.get('archive_sha256') for p in sources.values()}
@@ -291,7 +315,7 @@ def load_online_pair(args):
     pair = dict(meta={**collection, 'agent': config, 'motion_dir': str(args.motion_dir.resolve()),
                       'options': {'data_dir': str(data_dir)},
                       'world_initialization': {'mode': init_mode, 'arms': sources}},
-                update=update_steps, actors=actors, action_delta_rmse=None,
+                update=update_steps, actors=actors, actor_configs=actor_configs, action_delta_rmse=None,
                 checkpoints={arm: str(path) for arm, path in paths.items()},
                 comparison=dict(protocol='matched_online', archive_step=0 if from_scratch else archive['steps'],
                                 final_step=step,
@@ -308,6 +332,8 @@ def main():
     online = ('archive', 'motion-dir', 'data-dir', 'vanilla-checkpoint', 'queue-checkpoint')
     for arg in online:
         parser.add_argument('--' + arg, type=Path)
+    parser.add_argument('--gauss-checkpoint', type=Path,
+                        help='Optional Gaussian queue policy checkpoint (arm C_queue_gauss) for 4-way paired eval')
     parser.add_argument('--num-envs', type=int, default=128)
     parser.add_argument('--seed', type=int, default=7043)
     parser.add_argument('--push-tick', type=int, default=100)
@@ -320,7 +346,7 @@ def main():
     args = parser.parse_args()
     args.output = args.output.resolve()
     provided = [getattr(args, field.replace('-', '_')) is not None for field in online]
-    if args.pair is not None and not any(provided):
+    if args.pair is not None and not any(provided) and args.gauss_checkpoint is None:
         args.pair = args.pair.resolve()
         pair = torch.load(args.pair, weights_only=True, map_location='cpu')
         original = Path(pair['meta']['archive']).resolve() / 'model_final.pt'
